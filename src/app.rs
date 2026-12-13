@@ -28,7 +28,7 @@ use windows::core::{PCWSTR, w};
 use crate::capture::{MonitorInfo, monitors, primary_monitor};
 use crate::config::{Hotkey, Settings, default_out_dir, log_line};
 use crate::settings_ui::{self, WM_APP_SETTINGS_CLOSED};
-use crate::toaster::{self, WM_APP_TOAST_CLOSED, WM_APP_TOAST_FADE};
+use crate::toaster;
 use crate::worker::{Notifier, Status, UiEvent, WM_APP_EVENT, Worker};
 
 const WM_APP_TRAY: u32 = WM_APP + 1;
@@ -689,7 +689,6 @@ impl App {
         }
         let sound = !warning && title == "Clip saved" && self.settings.toast_sound;
         toaster::show(
-            self.hwnd,
             title,
             body,
             sound,
@@ -930,20 +929,6 @@ unsafe extern "system" fn tray_wndproc(
         }
         WM_APP_SETTINGS_CLOSED => {
             app.settings_closed();
-            LRESULT(0)
-        }
-        WM_APP_TOAST_CLOSED => {
-            // wParam 1 = fade finished, destroy the window.
-            if wparam.0 == 1 {
-                toaster::destroy(toaster::find());
-            }
-            LRESULT(0)
-        }
-        WM_APP_TOAST_FADE => {
-            // wParam 0 = a new toast replaced the old one, fade it out.
-            if wparam.0 == 0 {
-                toaster::begin_close(toaster::find(), hwnd);
-            }
             LRESULT(0)
         }
         WM_COMMAND => {

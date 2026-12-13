@@ -7,7 +7,6 @@
 //! no toolkit, no webview, opens instantly.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
 
 use anyhow::Result;
 use windows::Win32::Foundation::{
@@ -25,11 +24,6 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
-/// Posted to the tray window when the toast should close (fade) or is gone
-/// (destroy). `wParam` 0 = start fading, 1 = fade finished.
-pub const WM_APP_TOAST_CLOSED: u32 = WM_APP + 5;
-/// Posted to the tray window when a new toast replaces the old one.
-pub const WM_APP_TOAST_FADE: u32 = WM_APP + 6;
 
 const W: i32 = 283;
 /// One-line toast (title + detail) and the taller variant used when the
@@ -55,10 +49,6 @@ const WDA_MONITOR: WINDOW_DISPLAY_AFFINITY = WINDOW_DISPLAY_AFFINITY(0x0000_0001
 /// change while the process lives, and this is the line a bug report needs.
 static AFFINITY_REPORTED: AtomicBool = AtomicBool::new(false);
 const LIFETIME_MS: u64 = 4000;
-/// Fade-out duration before the window is destroyed.
-const FADE_MS: u64 = 350;
-const FADE_STEPS: u32 = 8;
-const FULL_ALPHA: u8 = 235;
 
 /// A quiet click: two short beeps, on a worker thread so the UI thread never
 /// waits for the sound.
@@ -77,7 +67,6 @@ struct Toast {
     height: i32,
     font_title: HFONT,
     font_detail: HFONT,
-    closing: bool,
 }
 
 impl Drop for Toast {
@@ -94,9 +83,9 @@ impl Drop for Toast {
 }
 
 /// Show a toast, replacing any toast currently on screen. The click plays only
-/// when `sound` is set (clip saved), not for warnings.
+/// when `sound` is set (clip saved), not for warnings. The toast closes itself,
+/// so no window handle has to be passed around after this call returns.
 pub fn show(
-    tray: HWND,
     title: &str,
     detail: &str,
     sound: bool,
@@ -112,11 +101,11 @@ pub fn show(
         Err(_) => return,
     };
     unsafe {
-        // A toast already on screen is faded out first.
-        if let Ok(old) = FindWindowW(w!("VidyaClipsToast"), PCWSTR::null()) {
-            if !old.0.is_null() {
-                let _ = PostMessageW(Some(tray), WM_APP_TOAST_FADE, WPARAM(0), LPARAM(0));
-            }
+        // Only one toast at a time: the previous one goes now, while this
+        // function still knows it is the one being replaced.
+        let old = find();
+        if !old.0.is_null() {
+            destroy(old);
         }
 
         // Measure the detail line before the window exists: a long filename has
@@ -130,7 +119,11 @@ pub fn show(
             H_ONE_LINE
         };
 
-        let style = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT;
+        // No WS_EX_LAYERED: Windows rejects SetWindowDisplayAffinity with
+        // ERROR_NOT_ENOUGH_MEMORY on a layered window, which is why the toast
+        // used to end up in clips. The rounded shape comes from a window
+        // region instead, and the toast is simply opaque.
+        let style = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT;
         let hwnd = match CreateWindowExW(
             style,
             w!("VidyaClipsToast"),
@@ -176,29 +169,32 @@ pub fn show(
             height,
             font_title,
             font_detail,
-            closing: false,
         });
         let ptr = Box::into_raw(toast);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
+
+        // Rounded corners without a layered window: the region clips the
+        // window itself, so the desktop shows through the corners.
+        let region = CreateRoundRectRgn(0, 0, W + 1, height + 1, 12, 12);
+        if !region.0.is_null() {
+            // The window owns the region after this call; do not delete it.
+            let _ = SetWindowRgn(hwnd, Some(region), true);
+        }
+
         position(hwnd, location, custom_x, custom_y, height);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), FULL_ALPHA, LWA_ALPHA);
-        // Showing a layered window can drop the affinity again on some builds;
-        // it was verified above, so this is just putting it back.
-        let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
         let _ = InvalidateRect(Some(hwnd), None, true);
+        let _ = UpdateWindow(hwnd);
 
-        // Close timer: posts back to the tray window, which owns everything.
-        let (tx, rx) = mpsc::channel::<()>();
-        // HWND wraps a raw pointer and isn't Send; pass its opaque numeric
-        // value to the timer thread and reconstruct it only for the Win32 call.
-        let tray_token = tray.0 as usize;
+        // The toast closes itself: the thread posts a close to this window, so
+        // a replaced toast can never close the one that took its place, and no
+        // HWND is kept and reused across messages.
+        let token = hwnd.0 as usize;
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(LIFETIME_MS));
-            let _ = tx.send(());
-            if rx.recv().is_ok() {
-                let tray_hwnd = HWND(tray_token as *mut _);
-                let _ = PostMessageW(Some(tray_hwnd), WM_APP_TOAST_CLOSED, WPARAM(1), LPARAM(0));
+            let toast = HWND(token as *mut _);
+            if IsWindow(Some(toast)).as_bool() {
+                let _ = PostMessageW(Some(toast), WM_CLOSE, WPARAM(0), LPARAM(0));
             }
         });
         if sound {
@@ -258,45 +254,7 @@ unsafe fn release_fonts(font_title: HFONT, font_detail: HFONT) {
     }
 }
 
-/// Start the fade-out of the toast window. Called when the close timer fires
-/// or a new toast replaces this one. `tray` receives the destroy message.
-pub fn begin_close(hwnd: HWND, tray: HWND) {
-    unsafe {
-        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Toast;
-        if ptr.is_null() {
-            let _ = DestroyWindow(hwnd);
-            return;
-        }
-        if (*ptr).closing {
-            return;
-        }
-        (*ptr).closing = true;
-        let (tx, rx) = mpsc::channel::<()>();
-        let toast_token = hwnd.0 as usize;
-        std::thread::spawn(move || {
-            for i in 1..=FADE_STEPS {
-                std::thread::sleep(std::time::Duration::from_millis(FADE_MS / FADE_STEPS as u64));
-                let alpha = FULL_ALPHA.saturating_mul((FADE_STEPS - i) as u8) / FADE_STEPS as u8;
-                let toast_hwnd = HWND(toast_token as *mut _);
-                unsafe {
-                    let _ = SetLayeredWindowAttributes(toast_hwnd, COLORREF(0), alpha, LWA_ALPHA);
-                }
-            }
-            let _ = tx.send(());
-        });
-        let tray_token = tray.0 as usize;
-        std::thread::spawn(move || {
-            if rx.recv().is_ok() {
-                let tray_hwnd = HWND(tray_token as *mut _);
-                let _ = PostMessageW(Some(tray_hwnd), WM_APP_TOAST_CLOSED, WPARAM(1), LPARAM(0));
-            }
-        });
-    }
-}
-
-
-
-/// Destroy the toast window once the fade finished.
+/// Destroy a toast window.
 pub fn destroy(hwnd: HWND) {
     unsafe {
         if !hwnd.0.is_null() {

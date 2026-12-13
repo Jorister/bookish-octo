@@ -74,11 +74,14 @@ hotkeys, or notification position applies immediately.
 
 The toast is excluded from screen capture, so saving a clip a second after
 another one no longer burns the first toast into the new clip — the notification
-is on your screen but not in the file. That needs a Windows that can hide a
-window from captures without leaving a mark (10 version 2004 and later); where
-it cannot, VidyaClips skips the toast and still plays the click, because a clean
-clip matters more than the notification. `vidyaclips.log` says which of the two
-happened, once per run.
+is on your screen but not in the file. Windows only grants that to a window that
+is not layered, so the toast is a plain opaque window shaped by a window region
+instead of a translucent, fading one: it appears and disappears rather than
+fading in and out. Where Windows cannot hide a window from captures without
+leaving a mark (before 10 version 2004), VidyaClips skips the toast and still
+plays the click, because a clean clip matters more than the notification.
+`vidyaclips.log` says which of the two happened, once per run, next to the
+version it started as.
 
 The click is played through the default audio device, so it does end up in the
 buffer's audio track; turn off `toast_sound` (or the toast itself) if that
