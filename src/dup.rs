@@ -15,6 +15,8 @@
 //! released, so a desktop update can never overwrite pixels that are still
 //! queued for the converter.
 
+use std::time::{Duration, Instant};
+
 use anyhow::{Context, Result, bail};
 use windows::Win32::Foundation::LUID;
 use windows::Win32::Foundation::RECT;
@@ -37,18 +39,32 @@ const TICKS: i64 = 10_000_000;
 /// over; it is temporary, so the buffer keeps running and skips those frames.
 const E_ACCESSDENIED: HRESULT = HRESULT(0x8007_0005u32 as i32);
 
+/// While the display is off or the session is locked, `DuplicateOutput` keeps
+/// failing. Retrying once a second is enough to pick the desktop back up the
+/// moment it becomes available again.
+const REACQUIRE_INTERVAL: Duration = Duration::from_secs(1);
+
 pub struct DesktopDuplication {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     monitor: HMONITOR,
-    output: IDXGIOutput1,
-    duplication: IDXGIOutputDuplication,
+    /// Kept alive for the lifetime of the duplication.
+    _output: IDXGIOutput1,
+    /// `None` while the previous interface is being replaced. DXGI allows a
+    /// single duplication per output, so the old interface has to be *released*
+    /// before a replacement can be created; keeping it alive here was why a
+    /// display change used to end the recording.
+    duplication: Option<IDXGIOutputDuplication>,
     /// Private copy of the last desktop frame, so `ReleaseFrame` is safe.
     copy: Option<ID3D11Texture2D>,
     width: u32,
     height: u32,
     qpc_freq: i64,
     secure_desktop_logged: bool,
+    /// When the last re-acquire attempt ran, so failures retry at a sane rate.
+    last_attempt: Option<Instant>,
+    /// First failure of the current outage, kept so recovery can be logged once.
+    last_error: Option<String>,
 }
 
 impl DesktopDuplication {
@@ -87,13 +103,15 @@ impl DesktopDuplication {
                 device: device.clone(),
                 context,
                 monitor,
-                output,
-                duplication,
+                _output: output,
+                duplication: Some(duplication),
                 copy: None,
                 width,
                 height,
                 qpc_freq: freq.max(1),
                 secure_desktop_logged: false,
+                last_attempt: None,
+                last_error: None,
             })
         }
     }
@@ -104,14 +122,22 @@ impl DesktopDuplication {
 
     /// Wait up to `timeout_ms` for the next desktop update. Returns the frame's
     /// timestamp in 100 ns units and a private copy of the pixels.
+    ///
+    /// A display change (screen off, lock screen, resolution switch, a game
+    /// entering or leaving fullscreen) invalidates the duplication. That is a
+    /// normal event, not a fatal error: the interface is released and rebuilt,
+    /// and the buffer waits for the desktop to come back instead of stopping.
     pub fn acquire(&mut self, timeout_ms: u32) -> Result<Option<(i64, ID3D11Texture2D)>> {
+        // Clone the COM pointer so the borrow of `self` ends here: the failure
+        // paths below replace `self.duplication`.
+        let Some(duplication) = self.duplication.clone() else {
+            return Ok(self.reacquire(timeout_ms));
+        };
+
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource: Option<IDXGIResource> = None;
 
-        let acquired = unsafe {
-            self.duplication
-                .AcquireNextFrame(timeout_ms, &mut info, &mut resource)
-        };
+        let acquired = unsafe { duplication.AcquireNextFrame(timeout_ms, &mut info, &mut resource) };
         let code = match acquired {
             Ok(()) => None,
             Err(e) => Some(e.code()),
@@ -121,8 +147,17 @@ impl DesktopDuplication {
                 return Ok(None);
             }
             if code == DXGI_ERROR_ACCESS_LOST || code == DXGI_ERROR_SESSION_DISCONNECTED {
-                self.reopen().context("re-acquire desktop duplication")?;
-                return Ok(None);
+                // Release the dead interface *before* creating its replacement:
+                // DXGI refuses a second duplication for the same output while
+                // the old one is still alive.
+                self.duplication = None;
+                self.copy = None;
+                self.secure_desktop_logged = false;
+                crate::config::log_line(
+                    "capture: display changed (screen off, lock, mode switch or fullscreen \
+                     app); re-acquiring desktop duplication",
+                );
+                return Ok(self.reacquire(timeout_ms));
             }
             if code == E_ACCESSDENIED {
                 if !self.secure_desktop_logged {
@@ -139,11 +174,53 @@ impl DesktopDuplication {
         let result = self.copy_frame(&info, resource.as_ref());
         // ReleaseFrame must happen exactly once per successful acquire, even if
         // copying failed, or the next AcquireNextFrame stalls.
-        unsafe {
-            let _ = self.duplication.ReleaseFrame();
+        if let Some(duplication) = self.duplication.clone() {
+            unsafe {
+                let _ = duplication.ReleaseFrame();
+            }
         }
         self.secure_desktop_logged = false;
         result
+    }
+
+    /// Try to rebuild the duplication, at most once per [`REACQUIRE_INTERVAL`].
+    /// Always returns `None`: while the desktop is unavailable the caller just
+    /// keeps producing the last frame, and the next call retries.
+    fn reacquire(&mut self, timeout_ms: u32) -> Option<(i64, ID3D11Texture2D)> {
+        if let Some(delay) = retry_delay(self.last_attempt, timeout_ms) {
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
+            return None;
+        }
+        self.last_attempt = Some(Instant::now());
+
+        match self.reopen() {
+            Ok(()) => {
+                if let Some(error) = self.last_error.take() {
+                    crate::config::log_line(&format!(
+                        "capture: desktop duplication re-acquired (was: {error})"
+                    ));
+                } else {
+                    crate::config::log_line(
+                        "capture: desktop duplication re-acquired after a display change",
+                    );
+                }
+            }
+            Err(e) => {
+                // Log once per outage: a locked machine would otherwise fill
+                // the log with one line per second.
+                if self.last_error.is_none() {
+                    let text = format!("{e:#}");
+                    crate::config::log_line(&format!(
+                        "capture: desktop duplication unavailable ({text}); buffering the last \
+                         frame and retrying"
+                    ));
+                    self.last_error = Some(text);
+                }
+            }
+        }
+        None
     }
 
     fn copy_frame(
@@ -213,27 +290,45 @@ impl DesktopDuplication {
     /// Re-create the duplication after a display mode change, lock screen or
     /// driver reset. The device and output handle stay valid in practice, but
     /// re-enumerating costs nothing and covers a monitor being re-attached.
+    ///
+    /// The old duplication and its private frame copy are dropped first: DXGI
+    /// hands out one duplication per output, and `DuplicateOutput` fails with
+    /// `E_INVALIDARG` ("output already duplicated") while the previous one is
+    /// still referenced.
     fn reopen(&mut self) -> Result<()> {
+        self.duplication = None;
+        self.copy = None;
         unsafe {
             let factory: IDXGIFactory1 = CreateDXGIFactory1().context("CreateDXGIFactory1")?;
             let (_adapter, output, width, height) = find_output(&factory, self.monitor)?;
             let unknown: IUnknown = self.device.cast()?;
-            self.output = output;
-            self.duplication = self
-                .output
+            let duplication = output
                 .DuplicateOutput(&unknown)
                 .context("DuplicateOutput (reopen)")?;
-            self.copy = None;
+            self._output = output;
+            self.duplication = Some(duplication);
             self.width = width;
             self.height = height;
         }
-        crate::config::log_line("capture: desktop duplication re-acquired after a display change");
         Ok(())
     }
 
     fn to_ticks(&self, qpc: i64) -> i64 {
         (qpc as u128 * TICKS as u128 / self.qpc_freq as u128) as i64
     }
+}
+
+/// How long the caller should wait before the next re-acquire attempt.
+/// `None` means "attempt now": either nothing has been tried yet, or the last
+/// attempt is old enough. The wait never exceeds the capture timeout, so a
+/// locked desktop is retried at a steady pace instead of spinning.
+fn retry_delay(last_attempt: Option<Instant>, timeout_ms: u32) -> Option<Duration> {
+    let at = last_attempt?;
+    let since = at.elapsed();
+    if since >= REACQUIRE_INTERVAL {
+        return None;
+    }
+    Some((REACQUIRE_INTERVAL - since).min(Duration::from_millis(timeout_ms.max(1) as u64)))
 }
 
 /// Locate the adapter and output that display `monitor`.
@@ -286,4 +381,25 @@ fn now_ticks() -> i64 {
         }
     }
     (qpc as u128 * TICKS as u128 / freq as u128) as i64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reacquire_is_throttled_to_one_attempt_per_interval() {
+        // Nothing tried yet: go straight to the desktop.
+        assert!(retry_delay(None, 20).is_none());
+
+        // An attempt that just failed must not be repeated immediately, and the
+        // pause may not exceed the caller's frame wait.
+        let delay = retry_delay(Some(Instant::now()), 20).expect("throttled");
+        assert!(!delay.is_zero());
+        assert!(delay <= Duration::from_millis(20), "delay {delay:?}");
+
+        // Once the interval has passed the desktop is probed again.
+        let old = Instant::now() - REACQUIRE_INTERVAL - Duration::from_millis(1);
+        assert!(retry_delay(Some(old), 20).is_none());
+    }
 }

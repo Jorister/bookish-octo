@@ -340,7 +340,7 @@ fn capture(args: &[String]) -> Result<()> {
     }
     let mut cap =
         Source::monitor(&rec.gpu.device, mon.hmonitor(), capture).context("start capture")?;
-    let (sw, sh) = cap.size();
+    let (mut sw, mut sh) = cap.size();
     rec.set_source_size(sw, sh)?;
     println!("capturing {} {sw}x{sh} -> {width}x{height}", cap.backend());
 
@@ -353,6 +353,13 @@ fn capture(args: &[String]) -> Result<()> {
     let mut seen_any = false;
 
     while Instant::now() < deadline {
+        let (w, h) = cap.size();
+        if (w, h) != (sw, sh) {
+            rec.set_source_size(w, h)?;
+            sw = w;
+            sh = h;
+            println!("source is now {w}x{h}");
+        }
         let signalled = cap.wait(wait_ms)?;
         let mut got = 0u32;
         if signalled {

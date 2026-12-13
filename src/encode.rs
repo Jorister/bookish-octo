@@ -114,6 +114,9 @@ pub struct Encoder {
     cfg: EncoderConfig,
     need_input: bool,
     output_ready: u32,
+    /// `ProcessOutput` asked for another attempt (stream change / bigger
+    /// buffer) without consuming the queued output.
+    retry_output: bool,
     pending: Option<PendingFrame>,
     /// Slots handed to the MFT and not yet released by an output sample.
     inflight: VecDeque<usize>,
@@ -125,6 +128,10 @@ pub struct Encoder {
     pub params: Option<CodecParams>,
     pub frames_in: u64,
     pub frames_out: u64,
+    /// Output samples the MFT has actually handed back. A sample may carry no
+    /// packet (parameter sets only), but it still frees the converter slot of
+    /// the frame it was produced from.
+    pulled_outputs: u64,
     pub frames_dropped: u64,
     pub stream_changes: u32,
 }
@@ -220,6 +227,7 @@ impl Encoder {
             cfg,
             need_input: true,
             output_ready: 0,
+            retry_output: false,
             pending: None,
             inflight: VecDeque::new(),
             done_slots: Vec::new(),
@@ -229,6 +237,7 @@ impl Encoder {
             params: None,
             frames_in: 0,
             frames_out: 0,
+            pulled_outputs: 0,
             frames_dropped: 0,
             stream_changes: 0,
         })
@@ -303,8 +312,11 @@ impl Encoder {
                     progressed = true;
                 }
 
-                if self.output_ready > 0 {
-                    self.output_ready -= 1;
+                if self.output_ready > 0 || self.retry_output {
+                    if self.output_ready > 0 {
+                        self.output_ready -= 1;
+                    }
+                    self.retry_output = false;
                     self.read_one()?;
                     progressed = true;
                 }
@@ -315,8 +327,11 @@ impl Encoder {
             }
 
             // A submitted frame is finished once its output sample has been
-            // pulled; release those slots in submission order.
-            let in_use = self.frames_in.saturating_sub(self.frames_out) as usize;
+            // pulled; release those slots in submission order. Counting pulled
+            // samples (not packets) matters: a sample that only carried
+            // parameter sets still leaves its slot reusable, and counting it as
+            // in-flight would leak a slot every GOP until capture starved.
+            let in_use = self.frames_in.saturating_sub(self.pulled_outputs) as usize;
             while self.inflight.len() > in_use {
                 if let Some(slot) = self.inflight.pop_front() {
                     self.done_slots.push(slot);
@@ -375,11 +390,17 @@ impl Encoder {
                     return Ok(());
                 }
                 if code == MF_E_TRANSFORM_STREAM_CHANGE {
+                    // The queued output is still waiting inside the MFT: retry
+                    // after installing the new media type instead of dropping
+                    // the "have output" event on the floor.
+                    self.retry_output = true;
                     self.renegotiate_output()?;
                     return Ok(());
                 }
                 if code == MF_E_BUFFERTOOSMALL {
+                    // Same sample again, with a bigger buffer.
                     self.out_sample_size = self.out_sample_size.saturating_mul(2);
+                    self.retry_output = true;
                     return Ok(());
                 }
                 return Err(anyhow!("ProcessOutput failed: {e}"));
@@ -387,7 +408,12 @@ impl Encoder {
         }
 
         let sample = unsafe { ManuallyDrop::take(&mut buffer.pSample) };
+        // The MFT may attach an event collection to an output sample; it is ours
+        // to release, and leaking one per frame would grow without bound.
+        let events = unsafe { ManuallyDrop::take(&mut buffer.pEvents) };
+        drop(events);
         if let Some(sample) = sample {
+            self.pulled_outputs += 1;
             if let Some(pkt) = self.sample_to_packet(&sample)? {
                 self.frames_out += 1;
                 self.packets.push(pkt);

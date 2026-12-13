@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
-use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+use windows::Win32::Graphics::Direct3D11::{D3D11_TEXTURE2D_DESC, ID3D11Texture2D};
 
 use crate::audio::{self, AudioConfig, AudioPipeline};
 use crate::encode::{CodecParams, EncodedPacket, Encoder, EncoderConfig};
@@ -139,6 +139,19 @@ impl Recorder {
     /// Feed a captured texture. It is copied onto our device's converter input
     /// and immediately converted to NV12.
     pub fn push_captured(&mut self, texture: &ID3D11Texture2D, pts: i64) -> Result<()> {
+        // The capture surface can change size mid-session: a mode switch on
+        // Desktop Duplication, or a frame pool re-created by the OS for WGC.
+        // `CopyResource` between differently sized textures silently does
+        // nothing, which used to leave the buffer "recording" a frozen picture.
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { texture.GetDesc(&mut desc) };
+        if desc.Width > 0
+            && desc.Height > 0
+            && (desc.Width, desc.Height) != self.gpu.source_size()
+        {
+            self.set_source_size(desc.Width, desc.Height)?;
+        }
+
         let idx = self.bgra_cursor;
         self.bgra_cursor = (self.bgra_cursor + 1) % self.gpu.bgra_count();
         self.gpu.copy_bgra(idx, texture);
