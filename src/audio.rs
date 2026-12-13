@@ -1,0 +1,994 @@
+//! Audio capture, buffering and AAC encoding.
+//!
+//! Two things happen here:
+//!
+//! 1. WASAPI shared-mode capture. We ask the audio engine for 48 kHz stereo
+//!    16-bit PCM and let its auto-converter handle devices that run at 44.1 kHz
+//!    or in float (the speakers on this machine do both), so the rest of the
+//!    pipeline only ever sees one format.
+//! 2. A PCM ring buffer. Audio is kept as raw PCM until save time, which lets a
+//!    clip be cut sample-accurately at the video timestamp instead of being
+//!    stuck with whole AAC frames.
+//!
+//! Encoding to AAC happens once, on save, through Media Foundation's AAC
+//! encoder. That keeps the capture thread cheap and avoids the drift that
+//! would come from encoding in real time while the video ring prunes.
+
+use std::collections::VecDeque;
+use std::ffi::c_void;
+use std::mem::ManuallyDrop;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail};
+use windows::Win32::Media::Audio::*;
+use windows::Win32::Media::MediaFoundation::*;
+use windows::Win32::System::Com::*;
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+
+/// The one audio format the pipeline works in.
+pub const SAMPLE_RATE: u32 = 48_000;
+pub const CHANNELS: usize = 2;
+/// Media Foundation / packet timeline: 100 ns ticks.
+pub const TICKS: i64 = 10_000_000;
+
+pub fn frames_to_ticks(frames: u32) -> i64 {
+    (frames as i64 * TICKS + SAMPLE_RATE as i64 / 2) / SAMPLE_RATE as i64
+}
+
+/// Current QPC time in 100 ns units, the same clock WGC and WASAPI report.
+pub fn now_ticks() -> i64 {
+    unsafe {
+        let mut freq = 0i64;
+        if QueryPerformanceFrequency(&mut freq).is_err() || freq <= 0 {
+            return 0;
+        }
+        let mut qpc = 0i64;
+        if QueryPerformanceCounter(&mut qpc).is_err() {
+            return 0;
+        }
+        (qpc as u128 * TICKS as u128 / freq as u128) as i64
+    }
+}
+
+pub fn ticks_to_frames(ticks: i64) -> i64 {
+    (ticks as i128 * SAMPLE_RATE as i128 / TICKS as i128) as i64
+}
+
+// ---------------------------------------------------------------------------
+// PCM ring
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+pub struct PcmPacket {
+    pub pts: i64,
+    /// Interleaved stereo s16.
+    pub data: Vec<i16>,
+}
+
+impl PcmPacket {
+    fn frames(&self) -> u32 {
+        (self.data.len() / CHANNELS) as u32
+    }
+
+    fn end_pts(&self) -> i64 {
+        self.pts + frames_to_ticks(self.frames())
+    }
+}
+
+/// Bounded history of captured PCM, oldest first.
+pub struct AudioRing {
+    packets: VecDeque<PcmPacket>,
+    max_bytes: usize,
+    bytes: usize,
+    max_secs: f32,
+    /// Diagnostics.
+    pub received: u64,
+}
+
+impl AudioRing {
+    pub fn new(keep_secs: f32) -> Self {
+        // Same margin philosophy as the video ring: always keep more than a
+        // clip so a save never has to touch the encoder's tail.
+        let max_secs = keep_secs + 8.0;
+        let max_bytes = (max_secs as f64 * SAMPLE_RATE as f64 * CHANNELS as f64 * 2.0) as usize;
+        Self {
+            packets: VecDeque::new(),
+            max_bytes,
+            bytes: 0,
+            max_secs,
+            received: 0,
+        }
+    }
+
+    pub fn push(&mut self, pts: i64, data: Vec<i16>) {
+        if data.is_empty() {
+            return;
+        }
+        self.bytes += data.len() * 2;
+        self.received += 1;
+        self.packets.push_back(PcmPacket { pts, data });
+
+        while self.packets.len() > 1 {
+            let too_long = self.span_secs() > self.max_secs;
+            let too_big = self.bytes > self.max_bytes;
+            if !too_long && !too_big {
+                break;
+            }
+            if let Some(old) = self.packets.pop_front() {
+                self.bytes -= old.data.len() * 2;
+            }
+        }
+    }
+
+    pub fn span_secs(&self) -> f32 {
+        match (self.packets.front(), self.packets.back()) {
+            (Some(a), Some(b)) => (b.end_pts() - a.pts) as f32 / TICKS as f32,
+            _ => 0.0,
+        }
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    pub fn packets(&self) -> usize {
+        self.packets.len()
+    }
+
+    /// Copy the PCM covering `[start, end)` into a fresh buffer, filling any
+    /// gap with silence. This is what makes audio/video sync exact: the caller
+    /// asks for the same tick range the video clip spans.
+    pub fn extract(&self, start: i64, end: i64) -> Vec<i16> {
+        if end <= start {
+            return Vec::new();
+        }
+        let total_frames = ticks_to_frames(end - start).max(0) as usize;
+        let mut out = vec![0i16; total_frames * CHANNELS];
+
+        for pkt in &self.packets {
+            let pkt_start = pkt.pts;
+            let pkt_end = pkt.end_pts();
+            let ov_start = pkt_start.max(start);
+            let ov_end = pkt_end.min(end);
+            if ov_end <= ov_start {
+                continue;
+            }
+            let src_off = ticks_to_frames(ov_start - pkt_start).max(0) as usize;
+            let dst_off = ticks_to_frames(ov_start - start).max(0) as usize;
+            let want = ticks_to_frames(ov_end - ov_start).max(0) as usize;
+            let src_frames = pkt.data.len() / CHANNELS;
+            let n = want
+                .min(src_frames.saturating_sub(src_off))
+                .min(total_frames.saturating_sub(dst_off));
+            if n == 0 {
+                continue;
+            }
+            let src = &pkt.data[src_off * CHANNELS..(src_off + n) * CHANNELS];
+            out[dst_off * CHANNELS..(dst_off + n) * CHANNELS].copy_from_slice(src);
+        }
+        out
+    }
+}
+
+/// Sum two equally sized stereo buffers with per-source gain, clipping to s16.
+pub fn mix(a: Option<&[i16]>, b: Option<&[i16]>, gain_a: f32, gain_b: f32) -> Vec<i16> {
+    let len = a
+        .map(|s| s.len())
+        .or_else(|| b.map(|s| s.len()))
+        .unwrap_or(0);
+    let mut out = vec![0i16; len];
+    for i in 0..len {
+        let mut v = 0.0f32;
+        if let Some(s) = a {
+            v += s.get(i).copied().unwrap_or(0) as f32 / 32768.0 * gain_a;
+        }
+        if let Some(s) = b {
+            v += s.get(i).copied().unwrap_or(0) as f32 / 32768.0 * gain_b;
+        }
+        out[i] = (v.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// WASAPI capture
+// ---------------------------------------------------------------------------
+
+/// A running capture thread plus its stop flag. Dropping it stops the stream.
+pub struct AudioCapture {
+    stop: Arc<AtomicBool>,
+    join: Option<JoinHandle<()>>,
+    error: Arc<Mutex<Option<String>>>,
+    pub label: &'static str,
+}
+
+impl AudioCapture {
+    /// Desktop audio via loopback on the default render endpoint.
+    pub fn loopback(ring: Arc<Mutex<AudioRing>>) -> Result<Self> {
+        Self::start(eRender, "system", ring)
+    }
+
+    /// Default microphone.
+    pub fn microphone(ring: Arc<Mutex<AudioRing>>) -> Result<Self> {
+        Self::start(eCapture, "mic", ring)
+    }
+
+    fn start(flow: EDataFlow, label: &'static str, ring: Arc<Mutex<AudioRing>>) -> Result<Self> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let error = Arc::new(Mutex::new(None));
+        let (tx, rx) = mpsc::channel::<Result<()>>();
+
+        let stop_thread = stop.clone();
+        let error_thread = error.clone();
+        let join = std::thread::Builder::new()
+            .name(format!("audio-{label}"))
+            .spawn(move || {
+                let result = capture_loop(flow, &ring, &stop_thread, &error_thread, &tx);
+                if let Err(e) = result {
+                    *error_thread.lock().unwrap() = Some(format!("{e:#}"));
+                }
+            })
+            .context("spawn audio thread")?;
+
+        match rx.recv_timeout(Duration::from_secs(3)) {
+            Ok(Ok(())) => Ok(Self {
+                stop,
+                join: Some(join),
+                error,
+                label,
+            }),
+            Ok(Err(e)) => {
+                let _ = join.join();
+                Err(e)
+            }
+            Err(_) => {
+                stop.store(true, Ordering::SeqCst);
+                let _ = join.join();
+                Err(anyhow!("{label} audio capture did not start in time"))
+            }
+        }
+    }
+
+    pub fn error(&self) -> Option<String> {
+        self.error.lock().unwrap().clone()
+    }
+
+    pub fn alive(&self) -> bool {
+        self.error.lock().unwrap().is_none() && self.join.is_some()
+    }
+}
+
+impl Drop for AudioCapture {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+fn capture_loop(
+    flow: EDataFlow,
+    ring: &Arc<Mutex<AudioRing>>,
+    stop: &Arc<AtomicBool>,
+    error: &Arc<Mutex<Option<String>>>,
+    ready: &mpsc::Sender<Result<()>>,
+) -> Result<()> {
+    unsafe {
+        // This thread gets its own apartment; the main thread's is not shared.
+        let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+        if hr.is_err() && hr != windows::Win32::Foundation::RPC_E_CHANGED_MODE {
+            hr.ok()?;
+        }
+
+        let init = (|| -> Result<(IAudioClient, IAudioCaptureClient)> {
+            let enumerator: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                    .context("create MMDeviceEnumerator")?;
+            let device = enumerator
+                .GetDefaultAudioEndpoint(flow, eConsole)
+                .context("no default audio endpoint")?;
+            let client: IAudioClient = device
+                .Activate(CLSCTX_ALL, None)
+                .context("activate IAudioClient")?;
+
+            let format = WAVEFORMATEX {
+                wFormatTag: WAVE_FORMAT_PCM as u16,
+                nChannels: CHANNELS as u16,
+                nSamplesPerSec: SAMPLE_RATE,
+                nAvgBytesPerSec: SAMPLE_RATE * CHANNELS as u32 * 2,
+                nBlockAlign: (CHANNELS * 2) as u16,
+                wBitsPerSample: 16,
+                cbSize: 0,
+            };
+            // Shared mode + auto conversion: one format, any device.
+            let mut flags =
+                AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+            if flow == eRender {
+                flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
+            }
+            client
+                .Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    flags,
+                    2_000_000, // 200 ms buffer
+                    0,
+                    &format,
+                    None,
+                )
+                .context("Initialize shared-mode capture")?;
+            let capture: IAudioCaptureClient = client
+                .GetService()
+                .context("GetService(IAudioCaptureClient)")?;
+            client.Start().context("start audio capture")?;
+            Ok((client, capture))
+        })();
+
+        let (client, capture) = match init {
+            Ok(v) => {
+                let _ = ready.send(Ok(()));
+                v
+            }
+            Err(e) => {
+                let _ = ready.send(Err(e));
+                return Ok(());
+            }
+        };
+
+        let mut freq = 0i64;
+        QueryPerformanceFrequency(&mut freq).ok();
+        let mut last_pts = 0i64;
+        let mut seen = false;
+
+        while !stop.load(Ordering::Relaxed) {
+            let pending = match capture.GetNextPacketSize() {
+                Ok(n) => n,
+                Err(e) => {
+                    *error.lock().unwrap() = Some(format!("GetNextPacketSize: {e}"));
+                    break;
+                }
+            };
+            if pending == 0 {
+                std::thread::sleep(Duration::from_millis(3));
+                continue;
+            }
+
+            let mut ptr: *mut u8 = std::ptr::null_mut();
+            let mut frames = 0u32;
+            let mut flags = 0u32;
+            let mut qpc = 0u64;
+            if let Err(e) =
+                capture.GetBuffer(&mut ptr, &mut frames, &mut flags, None, Some(&mut qpc))
+            {
+                *error.lock().unwrap() = Some(format!("GetBuffer: {e}"));
+                break;
+            }
+
+            let silence = (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0;
+            let mut data = vec![0i16; frames as usize * CHANNELS];
+            if !silence && !ptr.is_null() && frames > 0 {
+                let bytes =
+                    std::slice::from_raw_parts(ptr as *const u8, frames as usize * CHANNELS * 2);
+                // WASAPI hands us aligned s16, but read through bytes to avoid
+                // any alignment assumptions about the COM buffer.
+                for (i, chunk) in bytes.chunks_exact(2).enumerate() {
+                    data[i] = i16::from_le_bytes([chunk[0], chunk[1]]);
+                }
+            }
+
+            let pts = if qpc != 0 && freq > 0 {
+                (qpc as u128 * TICKS as u128 / freq as u128) as i64
+            } else if seen {
+                last_pts + frames_to_ticks(pending)
+            } else {
+                0
+            };
+            seen = true;
+            last_pts = pts;
+
+            if let Err(e) = capture.ReleaseBuffer(frames) {
+                *error.lock().unwrap() = Some(format!("ReleaseBuffer: {e}"));
+                break;
+            }
+
+            if let Ok(mut r) = ring.lock() {
+                r.push(pts, data);
+            }
+        }
+
+        let _ = client.Stop();
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AAC encoding
+// ---------------------------------------------------------------------------
+
+pub struct AacFrame {
+    pub pts: i64,
+    pub dur: i64,
+    pub data: Vec<u8>,
+}
+
+pub struct AacTrack {
+    pub frames: Vec<AacFrame>,
+    /// AudioSpecificConfig for the `esds` box.
+    pub asc: Vec<u8>,
+    pub sample_rate: u32,
+    pub channels: u16,
+}
+
+/// Encode a PCM window to raw AAC access units.
+///
+/// `start_pts` only seeds the MFT's sample timestamps; the muxer lays the
+/// first AAC frame down at movie time zero, so absolute values do not leak into
+/// the file.
+pub fn encode_aac(pcm: &[i16], bitrate: u32, start_pts: i64) -> Result<AacTrack> {
+    if pcm.is_empty() {
+        bail!("no audio to encode");
+    }
+    unsafe { encode_aac_inner(pcm, bitrate, start_pts) }
+}
+
+unsafe fn encode_aac_inner(pcm: &[i16], bitrate: u32, start_pts: i64) -> Result<AacTrack> {
+    let output_info = MFT_REGISTER_TYPE_INFO {
+        guidMajorType: MFMediaType_Audio,
+        guidSubtype: MFAudioFormat_AAC,
+    };
+    let mut activations: *mut Option<IMFActivate> = std::ptr::null_mut();
+    let mut count = 0u32;
+    MFTEnumEx(
+        MFT_CATEGORY_AUDIO_ENCODER,
+        MFT_ENUM_FLAG_ALL | MFT_ENUM_FLAG_SORTANDFILTER,
+        None,
+        Some(&output_info),
+        &mut activations,
+        &mut count,
+    )
+    .context("enumerate AAC encoders")?;
+    if count == 0 || activations.is_null() {
+        bail!("no AAC encoder available");
+    }
+    let list = std::slice::from_raw_parts(activations, count as usize);
+    let activate = list
+        .iter()
+        .flatten()
+        .next()
+        .ok_or_else(|| anyhow!("AAC encoder list was empty"))?
+        .clone();
+    CoTaskMemFree(Some(activations as *const c_void));
+
+    let transform: IMFTransform = activate.ActivateObject().context("activate AAC encoder")?;
+    if let Ok(attrs) = transform.GetAttributes() {
+        let _ = attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1);
+        let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
+    }
+
+    let output_type = pick_aac_output(&transform, bitrate)?;
+    // The Microsoft encoder reports HEAACWAVEINFO here (payload type + profile
+    // + struct type), not an AudioSpecificConfig, so only trust the blob if it
+    // parses as a real ASC. Otherwise build one from the format we requested.
+    let asc = read_asc(&output_type)
+        .filter(|b| valid_asc(b))
+        .unwrap_or_else(|| aac_asc(SAMPLE_RATE, CHANNELS as u16));
+    transform
+        .SetOutputType(0, &output_type, 0)
+        .context("SetOutputType(AAC)")?;
+
+    let input_type = pick_pcm_input(&transform)?;
+    transform
+        .SetInputType(0, &input_type, 0)
+        .context("SetInputType(PCM)")?;
+
+    transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
+    transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
+
+    let info = transform.GetOutputStreamInfo(0)?;
+    let provides_samples = (info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32) != 0;
+    let mut out_size = info.cbSize.max(64 * 1024);
+
+    let total_frames = pcm.len() / CHANNELS;
+    // AAC frames are 1024 samples. Pad the tail to a whole frame, plus two
+    // frames of slack: the encoder keeps two frames in its pipeline and will
+    // not emit them unless more input follows. Without the slack the last ~40 ms
+    // of every clip would be missing.
+    let target_frames = (total_frames + 1023) / 1024;
+    let padded_samples = (target_frames + 2) * 1024 * CHANNELS;
+    let mut padded = Vec::with_capacity(padded_samples);
+    padded.extend_from_slice(pcm);
+    padded.resize(padded_samples, 0);
+
+    let chunk_frames = 4800usize; // 100 ms
+    let mut frames: Vec<Vec<u8>> = Vec::new();
+    let mut pts = start_pts;
+
+    for chunk in padded.chunks(chunk_frames * CHANNELS) {
+        let n_frames = chunk.len() / CHANNELS;
+        let dur = frames_to_ticks(n_frames as u32);
+
+        let buffer = MFCreateMemoryBuffer((chunk.len() * 2) as u32)?;
+        let mut ptr: *mut u8 = std::ptr::null_mut();
+        buffer.Lock(&mut ptr, None, None)?;
+        std::ptr::copy_nonoverlapping(chunk.as_ptr() as *const u8, ptr, chunk.len() * 2);
+        buffer.Unlock()?;
+        buffer.SetCurrentLength((chunk.len() * 2) as u32)?;
+
+        let sample = MFCreateSample()?;
+        sample.AddBuffer(&buffer)?;
+        sample.SetSampleTime(pts)?;
+        sample.SetSampleDuration(dur)?;
+        transform
+            .ProcessInput(0, &sample, 0)
+            .context("AAC ProcessInput")?;
+        pts += dur;
+
+        drain_aac(&transform, provides_samples, &mut out_size, &mut frames)?;
+    }
+
+    transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0)?;
+    // Drain whatever the encoder still holds. Bounded so a stuck MFT cannot
+    // hang a save.
+    for _ in 0..64 {
+        let before = frames.len();
+        drain_aac(&transform, provides_samples, &mut out_size, &mut frames)?;
+        if frames.len() == before {
+            break;
+        }
+    }
+
+    if frames.is_empty() {
+        bail!("AAC encoder produced no output");
+    }
+
+    // Drop the two slack frames the padding produced. The grid is exact by
+    // construction; trusting MFT timestamps is unnecessary and some encoders
+    // report zero.
+    let frames: Vec<Vec<u8>> = frames.into_iter().take(target_frames).collect();
+    let total_ticks = frames_to_ticks(total_frames as u32);
+    let frame_ticks = frames_to_ticks(1024);
+    let n = frames.len();
+    let mut out = Vec::with_capacity(n);
+    for (i, data) in frames.into_iter().enumerate() {
+        let pts = frame_ticks * i as i64;
+        let dur = if i + 1 == n {
+            (total_ticks - pts).max(1)
+        } else {
+            frame_ticks
+        };
+        out.push(AacFrame { pts, dur, data });
+    }
+
+    Ok(AacTrack {
+        frames: out,
+        asc,
+        sample_rate: SAMPLE_RATE,
+        channels: CHANNELS as u16,
+    })
+}
+
+unsafe fn drain_aac(
+    transform: &IMFTransform,
+    provides_samples: bool,
+    out_size: &mut u32,
+    frames: &mut Vec<Vec<u8>>,
+) -> Result<()> {
+    loop {
+        let mut buffer = MFT_OUTPUT_DATA_BUFFER {
+            dwStreamID: 0,
+            pSample: ManuallyDrop::new(None),
+            dwStatus: 0,
+            pEvents: ManuallyDrop::new(None),
+        };
+        if !provides_samples {
+            let sample = MFCreateSample()?;
+            let mem = MFCreateMemoryBuffer(*out_size)?;
+            sample.AddBuffer(&mem)?;
+            buffer.pSample = ManuallyDrop::new(Some(sample));
+        }
+
+        let mut status = 0u32;
+        match transform.ProcessOutput(0, std::slice::from_mut(&mut buffer), &mut status) {
+            Ok(()) => {
+                let sample = ManuallyDrop::take(&mut buffer.pSample);
+                let events = ManuallyDrop::take(&mut buffer.pEvents);
+                drop(events);
+                if let Some(sample) = sample {
+                    let buf = sample.ConvertToContiguousBuffer()?;
+                    let mut ptr: *mut u8 = std::ptr::null_mut();
+                    let mut len = 0u32;
+                    buf.Lock(&mut ptr, None, Some(&mut len))?;
+                    if !ptr.is_null() && len > 0 {
+                        frames.push(std::slice::from_raw_parts(ptr, len as usize).to_vec());
+                    }
+                    let _ = buf.Unlock();
+                }
+            }
+            Err(e) => {
+                let code = e.code();
+                if code == MF_E_TRANSFORM_NEED_MORE_INPUT {
+                    return Ok(());
+                }
+                if code == MF_E_TRANSFORM_STREAM_CHANGE {
+                    renegotiate_audio_output(transform)?;
+                    continue;
+                }
+                if code == MF_E_BUFFERTOOSMALL {
+                    *out_size = out_size.saturating_mul(2);
+                    continue;
+                }
+                bail!("AAC ProcessOutput failed: {e}");
+            }
+        }
+    }
+}
+
+unsafe fn renegotiate_audio_output(transform: &IMFTransform) -> Result<()> {
+    let mut idx = 0u32;
+    loop {
+        match transform.GetOutputAvailableType(0, idx) {
+            Ok(t) => {
+                if transform.SetOutputType(0, &t, 0).is_ok() {
+                    return Ok(());
+                }
+                idx += 1;
+            }
+            Err(_) => bail!("AAC stream change but no usable output type"),
+        }
+    }
+}
+
+unsafe fn pick_aac_output(transform: &IMFTransform, bitrate: u32) -> Result<IMFMediaType> {
+    let mut idx = 0u32;
+    loop {
+        let mt = transform
+            .GetOutputAvailableType(0, idx)
+            .with_context(|| format!("AAC output type {idx}"))?;
+        let subtype = mt.GetGUID(&MF_MT_SUBTYPE).unwrap_or_default();
+        if subtype != MFAudioFormat_AAC {
+            idx += 1;
+            continue;
+        }
+
+        let _ = mt.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, CHANNELS as u32);
+        let _ = mt.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, SAMPLE_RATE);
+        let _ = mt.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+        let _ = mt.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, (CHANNELS * 2) as u32);
+        let _ = mt.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, bitrate / 8);
+        let _ = mt.SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 0); // raw AAC, no ADTS
+        let _ = mt.SetUINT32(&MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0x29); // AAC-LC
+
+        if transform
+            .SetOutputType(0, &mt, MFT_SET_TYPE_TEST_ONLY.0 as u32)
+            .is_ok()
+        {
+            return Ok(mt);
+        }
+        // Fall back to the MFT's own defaults rather than refusing to record
+        // audio at all.
+        let base = transform.GetOutputAvailableType(0, idx)?;
+        if transform
+            .SetOutputType(0, &base, MFT_SET_TYPE_TEST_ONLY.0 as u32)
+            .is_ok()
+        {
+            return Ok(base);
+        }
+        bail!("AAC encoder rejected every output type");
+    }
+}
+
+unsafe fn pick_pcm_input(transform: &IMFTransform) -> Result<IMFMediaType> {
+    let mut idx = 0u32;
+    loop {
+        let mt = transform
+            .GetInputAvailableType(0, idx)
+            .with_context(|| format!("AAC input type {idx}"))?;
+        let subtype = mt.GetGUID(&MF_MT_SUBTYPE).unwrap_or_default();
+        let sr = mt.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND).unwrap_or(0);
+        let ch = mt.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS).unwrap_or(0);
+        let bits = mt.GetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE).unwrap_or(0);
+        if subtype == MFAudioFormat_PCM && sr == SAMPLE_RATE && ch == CHANNELS as u32 && bits == 16
+        {
+            return Ok(mt);
+        }
+        idx += 1;
+    }
+}
+
+unsafe fn read_asc(mt: &IMFMediaType) -> Option<Vec<u8>> {
+    let size = mt.GetBlobSize(&MF_MT_USER_DATA).ok()?;
+    if size == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; size as usize];
+    let mut got = 0u32;
+    mt.GetBlob(&MF_MT_USER_DATA, &mut buf, Some(&mut got))
+        .ok()?;
+    buf.truncate(got as usize);
+    if buf.is_empty() { None } else { Some(buf) }
+}
+
+/// Does this blob start with a plausible AudioSpecificConfig?
+fn valid_asc(b: &[u8]) -> bool {
+    if b.len() < 2 {
+        return false;
+    }
+    let object_type = b[0] >> 3;
+    let freq_index = ((b[0] & 0x07) << 1) | (b[1] >> 7);
+    let channels = (b[1] >> 3) & 0x0f;
+    (1..=4).contains(&object_type) && freq_index <= 12 && channels > 0
+}
+
+/// Build a two-byte AAC-LC AudioSpecificConfig for the format we asked the
+/// encoder for.
+fn aac_asc(sample_rate: u32, channels: u16) -> Vec<u8> {
+    const RATES: [u32; 13] = [
+        96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025,
+        8_000, 7_350,
+    ];
+    let index = RATES.iter().position(|&r| r == sample_rate).unwrap_or(3) as u32;
+    let v = (2u32 << 11) | (index << 7) | ((channels as u32 & 0x0f) << 3);
+    vec![(v >> 8) as u8, v as u8]
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic tone (tests / headless verification)
+// ---------------------------------------------------------------------------
+
+pub struct ToneGen {
+    phase: f32,
+    freq: f32,
+}
+
+impl ToneGen {
+    pub fn new(freq: f32) -> Self {
+        Self { phase: 0.0, freq }
+    }
+
+    /// Generate `frames` stereo samples at 440 Hz. Amplitude is deliberately
+    /// modest so the mixed test tone never clips.
+    pub fn next(&mut self, frames: u32) -> Vec<i16> {
+        let step = std::f32::consts::TAU * self.freq / SAMPLE_RATE as f32;
+        let mut out = Vec::with_capacity(frames as usize * CHANNELS);
+        for _ in 0..frames {
+            let s = (self.phase.sin() * 0.18 * 32767.0).round() as i16;
+            self.phase = (self.phase + step) % std::f32::consts::TAU;
+            out.push(s);
+            out.push(s);
+        }
+        out
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pipeline glue
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+pub struct AudioConfig {
+    pub game: bool,
+    pub mic: bool,
+    pub game_gain: f32,
+    pub mic_gain: f32,
+    pub bitrate: u32,
+}
+
+impl Default for AudioConfig {
+    fn default() -> Self {
+        Self {
+            game: true,
+            mic: false,
+            game_gain: 1.0,
+            mic_gain: 1.0,
+            bitrate: 192_000,
+        }
+    }
+}
+
+/// Owns the capture threads and the PCM rings for every enabled source.
+pub struct AudioPipeline {
+    game: Option<Arc<Mutex<AudioRing>>>,
+    mic: Option<Arc<Mutex<AudioRing>>>,
+    captures: Vec<AudioCapture>,
+    game_gain: f32,
+    mic_gain: f32,
+    bitrate: u32,
+    tone: Option<ToneGen>,
+    pub warnings: Vec<String>,
+}
+
+impl AudioPipeline {
+    /// Start whichever sources were requested. A source that fails (unplugged
+    /// mic, no default device) is reported as a warning instead of aborting the
+    /// whole recording.
+    pub fn start(cfg: AudioConfig, keep_secs: f32) -> Self {
+        let mut pipe = Self {
+            game: None,
+            mic: None,
+            captures: Vec::new(),
+            game_gain: cfg.game_gain,
+            mic_gain: cfg.mic_gain,
+            bitrate: cfg.bitrate,
+            tone: None,
+            warnings: Vec::new(),
+        };
+
+        if cfg.game {
+            let ring = Arc::new(Mutex::new(AudioRing::new(keep_secs)));
+            match AudioCapture::loopback(ring.clone()) {
+                Ok(c) => {
+                    pipe.captures.push(c);
+                    pipe.game = Some(ring);
+                }
+                Err(e) => pipe
+                    .warnings
+                    .push(format!("system audio unavailable: {e:#}")),
+            }
+        }
+        if cfg.mic {
+            let ring = Arc::new(Mutex::new(AudioRing::new(keep_secs)));
+            match AudioCapture::microphone(ring.clone()) {
+                Ok(c) => {
+                    pipe.captures.push(c);
+                    pipe.mic = Some(ring);
+                }
+                Err(e) => pipe.warnings.push(format!("microphone unavailable: {e:#}")),
+            }
+        }
+        pipe
+    }
+
+    /// A pipeline with no devices, fed a generated tone. Lets the whole audio
+    /// path (ring -> mix -> AAC -> MP4) be tested without touching hardware.
+    pub fn synthetic(keep_secs: f32, bitrate: u32) -> Self {
+        Self {
+            game: Some(Arc::new(Mutex::new(AudioRing::new(keep_secs)))),
+            mic: None,
+            captures: Vec::new(),
+            game_gain: 1.0,
+            mic_gain: 1.0,
+            bitrate,
+            tone: Some(ToneGen::new(440.0)),
+            warnings: Vec::new(),
+        }
+    }
+
+    pub fn active(&self) -> bool {
+        self.game.is_some() || self.mic.is_some()
+    }
+
+    pub fn bitrate(&self) -> u32 {
+        self.bitrate
+    }
+
+    pub fn push_tone(&mut self, pts: i64, frames: u32) {
+        let Some(tone) = self.tone.as_mut() else {
+            return;
+        };
+        let pcm = tone.next(frames);
+        if let Some(ring) = &self.game {
+            if let Ok(mut r) = ring.lock() {
+                r.push(pts, pcm);
+            }
+        }
+    }
+
+    /// Mixed PCM for the exact video window.
+    pub fn mix(&self, start: i64, end: i64) -> Vec<i16> {
+        let game = self
+            .game
+            .as_ref()
+            .map(|r| r.lock().unwrap().extract(start, end));
+        let mic = self
+            .mic
+            .as_ref()
+            .map(|r| r.lock().unwrap().extract(start, end));
+        mix(
+            game.as_deref(),
+            mic.as_deref(),
+            self.game_gain,
+            self.mic_gain,
+        )
+    }
+
+    /// One-line state for the CLI, including any source that died mid-record.
+    pub fn describe(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(r) = &self.game {
+            let r = r.lock().unwrap();
+            parts.push(format!("system {:.1}s/{} pkt", r.span_secs(), r.packets()));
+        }
+        if let Some(r) = &self.mic {
+            let r = r.lock().unwrap();
+            parts.push(format!("mic {:.1}s/{} pkt", r.span_secs(), r.packets()));
+        }
+        for c in &self.captures {
+            if let Some(e) = c.error() {
+                parts.push(format!("{} failed: {e}", c.label));
+            }
+        }
+        if parts.is_empty() {
+            "audio: off".into()
+        } else {
+            format!("audio: {} ({} kbps)", parts.join(", "), self.bitrate / 1000)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn packet(pts: i64, frames: u32, value: i16) -> PcmPacket {
+        PcmPacket {
+            pts,
+            data: vec![value; frames as usize * CHANNELS],
+        }
+    }
+
+    #[test]
+    fn extract_is_sample_accurate() {
+        let mut ring = AudioRing::new(30.0);
+        // Two contiguous 10 ms packets.
+        let dur = frames_to_ticks(480);
+        ring.push(1_000_000, packet(0, 480, 100).data);
+        ring.push(1_000_000 + dur, packet(0, 480, 200).data);
+
+        let out = ring.extract(1_000_000 + dur / 2, 1_000_000 + dur + dur / 2);
+        let frames = out.len() / CHANNELS;
+        assert!((frames as i64 - 480).abs() <= 1, "frames {frames}");
+        assert_eq!(out[0], 100);
+        assert_eq!(out[out.len() - CHANNELS], 200);
+    }
+
+    #[test]
+    fn gaps_are_silence() {
+        let mut ring = AudioRing::new(30.0);
+        ring.push(0, packet(0, 480, 300).data);
+        // A full second later, a second packet.
+        ring.push(TICKS, packet(0, 480, 400).data);
+
+        // 20 ms window strictly inside the gap.
+        let out = ring.extract(frames_to_ticks(480), frames_to_ticks(1440));
+        assert!(!out.is_empty());
+        assert!(out.iter().all(|&s| s == 0), "expected silence in the gap");
+    }
+
+    #[test]
+    fn ring_prunes_by_time_not_all_at_once() {
+        let mut ring = AudioRing::new(0.01);
+        for i in 0..10 {
+            ring.push(i * TICKS, packet(0, 480, 1).data);
+        }
+        assert!(ring.packets() >= 1);
+        assert!(ring.span_secs() <= 9.0);
+    }
+
+    #[test]
+    fn mix_clips_and_applies_gain() {
+        let a = vec![8000i16, -8000];
+        let b = vec![8000i16, -8000];
+        let out = mix(Some(&a), Some(&b), 1.0, 1.0);
+        assert!((out[0] as i32 - 16_000).abs() <= 1, "sum {}", out[0]);
+        assert!((out[1] as i32 + 16_000).abs() <= 1, "sum {}", out[1]);
+
+        let out = mix(Some(&a), None, 2.0, 1.0);
+        assert!((out[0] as i32 - 16_000).abs() <= 1, "gain {}", out[0]);
+
+        let loud = vec![30_000i16];
+        let out = mix(Some(&loud), Some(&loud), 1.0, 1.0);
+        assert_eq!(out[0], 32767);
+    }
+
+    #[test]
+    fn tone_has_expected_length() {
+        let mut t = ToneGen::new(440.0);
+        let pcm = t.next(480);
+        assert_eq!(pcm.len(), 480 * CHANNELS);
+        assert!(pcm.iter().any(|&s| s != 0));
+    }
+}
