@@ -61,14 +61,61 @@ const ID_TOAST_SOUND: i32 = 137;
 const ID_TOAST_TEST: i32 = 138;
 const ID_GITHUB: i32 = 139;
 const ID_FILENAME_DEFAULT: i32 = 140;
+const ID_FILENAME_HELP: i32 = 141;
 
 const CLIENT_W: i32 = 486;
-const CLIENT_H: i32 = 716;
+const CLIENT_H: i32 = 696;
 
 /// Shown (and opened) at the bottom left of the window. Static link: the app
 /// itself never touches the network.
 const REPO_URL: &str = "https://github.com/maxwhackem/vidyaclips";
 const REPO_LABEL: &str = "github.com/maxwhackem/vidyaclips";
+
+// Tooltip messages and styles from commctrl.h. Spelled out here so the balloon
+// needs nothing beyond the window APIs this file already uses.
+const TTM_ADDTOOLW: u32 = WM_USER + 50;
+const TTM_SETMAXTIPWIDTH: u32 = WM_USER + 24;
+const TTM_SETDELAYTIME: u32 = WM_USER + 3;
+/// TTDT_AUTOPOP: how long the balloon stays up once it appears.
+const TTDT_AUTOPOP: usize = 2;
+const TTS_ALWAYSTIP: u32 = 0x0001;
+const TTS_BALLOON: u32 = 0x0040;
+const TTF_IDISHWND: u32 = 0x0001;
+const TTF_SUBCLASS: u32 = 0x0010;
+/// Width limit that lets the balloon wrap onto several lines.
+const TOOLTIP_WIDTH: i32 = 330;
+
+/// Shown in the balloon behind the filename "?". One token per line, so the
+/// list stays readable without a paragraph of help text in the window.
+const TOKEN_HELP: &str = "Tokens are plain text, replaced when you save:\r\n\
+%vidyaclips% = vidyaclips\r\n\
+%fulldate% = 2026-12-13\r\n\
+%time% = 20-01-44\r\n\
+%year% = 2026   %month% = 12   %day% = 13\r\n\
+%hour% = 20   %minute% = 01   %second% = 44\r\n\
+%windowname% = title of the window in front\r\n\
+%process% = its program, e.g. SonsOfTheForest\r\n\
+Anything else is kept exactly as typed.";
+
+/// `TTTOOLINFOW` from commctrl.h, declared by hand because windows-rs only
+/// exposes it behind a feature this app otherwise does not need. comctl32 reads
+/// most of these fields, so the compiler cannot see them used.
+#[repr(C)]
+#[allow(dead_code)]
+struct ToolInfoW {
+    cb_size: u32,
+    flags: u32,
+    hwnd: HWND,
+    /// With TTF_IDISHWND this is the control the balloon points at.
+    id: usize,
+    rect: RECT,
+    hinst: HINSTANCE,
+    text: PWSTR,
+    lparam: LPARAM,
+    reserved: *mut c_void,
+    /// comctl32 keeps internal state here; the struct has to include it.
+    scratch: [u16; 80],
+}
 
 /// Posted to the tray window when this window goes away. Sending a message
 /// instead of calling back into `App` keeps the two window procedures from
@@ -112,6 +159,8 @@ pub struct Form {
     font: HFONT,
     c: Controls,
     monitors: Vec<(String, String)>,
+    /// Text buffer the tooltip points at; owned here so it outlives the window.
+    help: Vec<u16>,
 }
 
 impl Drop for Form {
@@ -137,6 +186,7 @@ pub unsafe fn open(app: *mut App, settings: Settings) -> Result<()> {
         hwnd: HWND::default(),
         font: create_font(),
         c: Controls::default(),
+        help: Vec::new(),
     });
     let form_ptr = Box::into_raw(form);
 
@@ -591,7 +641,7 @@ unsafe fn build(form: &mut Form, hwnd: HWND) {
         f,
     );
 
-    group(hwnd, "Output", 12, 444, 462, 116, f);
+    group(hwnd, "Output", 12, 444, 462, 96, f);
     label(hwnd, "Folder", 26, 468, 40, 18, f);
     form.c.out = edit(hwnd, &s.out_dir, ID_OUT, 70, 465, 298, 23, f);
     child(
@@ -608,7 +658,10 @@ unsafe fn build(form: &mut Form, hwnd: HWND) {
     );
 
     label(hwnd, "Filename", 26, 496, 50, 18, f);
-    form.c.filename = edit(hwnd, &s.filename, ID_FILENAME, 78, 493, 300, 23, f);
+    // The token list lives in a balloon tooltip instead of a label, so it can be
+    // as long as it needs to be without being clipped by the group box.
+    let help_button = button(hwnd, "?", ID_FILENAME_HELP, 78, 491, 22, 26, false, f);
+    form.c.filename = edit(hwnd, &s.filename, ID_FILENAME, 104, 493, 274, 23, f);
     button(
         hwnd,
         "Default",
@@ -620,40 +673,31 @@ unsafe fn build(form: &mut Form, hwnd: HWND) {
         false,
         f,
     );
-    label(
-        hwnd,
-        "Tokens are plain text, replaced when you save: %vidyaclips% %fulldate% %time% \
-         %year% %month% %day% %hour% %minute% %second% %windowname% %process%",
-        26,
-        520,
-        430,
-        34,
-        f,
-    );
+    token_tooltip(form, hwnd, help_button);
 
-    group(hwnd, "Notifications", 12, 568, 462, 96, f);
-    label(hwnd, "Toast position", 26, 590, 78, 18, f);
-    form.c.toast_position = combo(hwnd, ID_TOAST_POSITION, 108, 587, 150, f);
-    label(hwnd, "X", 270, 590, 16, 18, f);
-    form.c.toast_x = edit(hwnd, &s.toast_x.to_string(), ID_TOAST_X, 288, 587, 54, 23, f);
-    label(hwnd, "Y", 352, 590, 16, 18, f);
-    form.c.toast_y = edit(hwnd, &s.toast_y.to_string(), ID_TOAST_Y, 370, 587, 54, 23, f);
+    group(hwnd, "Notifications", 12, 548, 462, 96, f);
+    label(hwnd, "Toast position", 26, 570, 78, 18, f);
+    form.c.toast_position = combo(hwnd, ID_TOAST_POSITION, 108, 567, 150, f);
+    label(hwnd, "X", 270, 570, 16, 18, f);
+    form.c.toast_x = edit(hwnd, &s.toast_x.to_string(), ID_TOAST_X, 288, 567, 54, 23, f);
+    label(hwnd, "Y", 352, 570, 16, 18, f);
+    form.c.toast_y = edit(hwnd, &s.toast_y.to_string(), ID_TOAST_Y, 370, 567, 54, 23, f);
 
-    form.c.toast_enabled = check(hwnd, "Show toast", ID_TOAST_ENABLED, 26, 615, 110, f);
-    form.c.toast_sound = check(hwnd, "Sound", ID_TOAST_SOUND, 150, 615, 90, f);
-    button(hwnd, "Test toast", ID_TOAST_TEST, 376, 612, 82, 24, false, f);
+    form.c.toast_enabled = check(hwnd, "Show toast", ID_TOAST_ENABLED, 26, 595, 110, f);
+    form.c.toast_sound = check(hwnd, "Sound", ID_TOAST_SOUND, 150, 595, 90, f);
+    button(hwnd, "Test toast", ID_TOAST_TEST, 376, 592, 82, 24, false, f);
     label(
         hwnd,
         "Custom X/Y are pixels from the screen's upper-left corner.",
         26,
-        640,
+        620,
         430,
         16,
         f,
     );
 
-    button(hwnd, "Save", ID_SAVE, 274, 676, 90, 28, true, f);
-    button(hwnd, "Cancel", ID_CANCEL, 374, 676, 90, 28, false, f);
+    button(hwnd, "Save", ID_SAVE, 274, 654, 90, 28, true, f);
+    button(hwnd, "Cancel", ID_CANCEL, 374, 654, 90, 28, false, f);
 
     // Version and repository link hug the bottom-left corner. The link is a
     // static control with SS_NOTIFY (0x0100), so a click arrives as a command.
@@ -661,7 +705,7 @@ unsafe fn build(form: &mut Form, hwnd: HWND) {
         hwnd,
         concat!("VidyaClips ", env!("CARGO_PKG_VERSION")),
         26,
-        674,
+        654,
         160,
         16,
         f,
@@ -673,7 +717,7 @@ unsafe fn build(form: &mut Form, hwnd: HWND) {
         WS_CHILD | WS_VISIBLE | WINDOW_STYLE(0x0100),
         ID_GITHUB,
         26,
-        692,
+        670,
         246,
         16,
         f,
@@ -873,6 +917,63 @@ unsafe fn collect(form: &Form) -> Result<Settings, String> {
 
     s.clamp();
     Ok(s)
+}
+
+/// Create the balloon that lists the filename tokens. It appears when the
+/// pointer rests on the "?" button, like a Windows help bubble, and stays up
+/// long enough to read.
+unsafe fn token_tooltip(form: &mut Form, parent: HWND, anchor: HWND) {
+    // The tool points at this buffer for as long as the window lives.
+    form.help = TOKEN_HELP.encode_utf16().chain(std::iter::once(0)).collect();
+    let tip = match CreateWindowExW(
+        WS_EX_TOPMOST,
+        w!("tooltips_class32"),
+        PCWSTR::null(),
+        WS_POPUP | WINDOW_STYLE(TTS_ALWAYSTIP | TTS_BALLOON),
+        0,
+        0,
+        0,
+        0,
+        Some(parent),
+        None,
+        None,
+        None,
+    ) {
+        Ok(hwnd) => hwnd,
+        // No balloon just means the "?" does nothing; the field still works.
+        Err(_) => return,
+    };
+    SendMessageW(
+        tip,
+        TTM_SETMAXTIPWIDTH,
+        Some(WPARAM(0)),
+        Some(LPARAM(TOOLTIP_WIDTH as isize)),
+    );
+    SendMessageW(
+        tip,
+        TTM_SETDELAYTIME,
+        Some(WPARAM(TTDT_AUTOPOP)),
+        Some(LPARAM(20_000)),
+    );
+
+    let mut info = ToolInfoW {
+        cb_size: std::mem::size_of::<ToolInfoW>() as u32,
+        flags: TTF_IDISHWND | TTF_SUBCLASS,
+        hwnd: parent,
+        id: anchor.0 as usize,
+        rect: RECT::default(),
+        hinst: HINSTANCE::default(),
+        text: PWSTR(form.help.as_mut_ptr()),
+        lparam: LPARAM(0),
+        reserved: std::ptr::null_mut(),
+        scratch: [0; 80],
+    };
+    SendMessageW(
+        tip,
+        TTM_ADDTOOLW,
+        Some(WPARAM(0)),
+        Some(LPARAM(&mut info as *mut ToolInfoW as isize)),
+    );
 }
 
 fn toast_position_value(index: i32) -> &'static str {
