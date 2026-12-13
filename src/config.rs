@@ -57,6 +57,11 @@ pub struct Settings {
     pub out_dir: String,
     pub hotkey_save: String,
     pub hotkey_short: String,
+    /// Toast location: top_left, top_right, bottom_left, bottom_right, custom.
+    pub toast_position: String,
+    /// Custom toast coordinates in screen pixels from the upper-left corner.
+    pub toast_x: i32,
+    pub toast_y: i32,
     /// Start the buffer when Clipsmith launches. Turning this off is useful
     /// when the tool should sit in the tray until asked.
     pub autostart: bool,
@@ -84,6 +89,9 @@ impl Default for Settings {
             out_dir: DEFAULT_OUT_DIR.into(),
             hotkey_save: DEFAULT_SAVE_HOTKEY.into(),
             hotkey_short: DEFAULT_SHORT_HOTKEY.into(),
+            toast_position: "top_right".into(),
+            toast_x: 24,
+            toast_y: 24,
             autostart: true,
         }
     }
@@ -168,6 +176,14 @@ impl Settings {
         if Hotkey::parse(&self.hotkey_short).is_none() {
             self.hotkey_short = DEFAULT_SHORT_HOTKEY.into();
         }
+        if !matches!(
+            self.toast_position.as_str(),
+            "top_left" | "top_right" | "bottom_left" | "bottom_right" | "custom"
+        ) {
+            self.toast_position = "top_right".into();
+        }
+        self.toast_x = self.toast_x.clamp(0, 32_767);
+        self.toast_y = self.toast_y.clamp(0, 32_767);
     }
 
     /// Whether changing to `other` requires restarting the capture pipeline.
@@ -460,6 +476,9 @@ mod tests {
             bitrate_mbps: 1000.0,
             audio_kbps: 5,
             capture: "nonsense".into(),
+            toast_position: "nonsense".into(),
+            toast_x: -10,
+            toast_y: 50_000,
             ..Default::default()
         };
         s.clamp();
@@ -469,6 +488,9 @@ mod tests {
         assert_eq!(s.bitrate_mbps, 120.0);
         assert_eq!(s.audio_kbps, 64);
         assert_eq!(s.capture, "auto");
+        assert_eq!(s.toast_position, "top_right");
+        assert_eq!(s.toast_x, 0);
+        assert_eq!(s.toast_y, 32_767);
     }
 
     #[test]

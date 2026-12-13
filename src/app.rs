@@ -642,7 +642,15 @@ impl App {
             return;
         }
         let sound = !warning && title == "Clip saved";
-        toaster::show(self.hwnd, title, body, sound);
+        toaster::show(
+            self.hwnd,
+            title,
+            body,
+            sound,
+            &self.settings.toast_position,
+            self.settings.toast_x,
+            self.settings.toast_y,
+        );
     }
 
     fn on_tray(&mut self, event: u32) {

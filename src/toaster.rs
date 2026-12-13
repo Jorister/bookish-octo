@@ -71,7 +71,15 @@ impl Drop for Toast {
 
 /// Show a toast, replacing any toast currently on screen. The click plays only
 /// when `sound` is set (clip saved), not for warnings.
-pub fn show(tray: HWND, title: &str, detail: &str, sound: bool) {
+pub fn show(
+    tray: HWND,
+    title: &str,
+    detail: &str,
+    sound: bool,
+    location: &str,
+    custom_x: i32,
+    custom_y: i32,
+) {
     if register_class().is_err() {
         return;
     }
@@ -114,7 +122,7 @@ pub fn show(tray: HWND, title: &str, detail: &str, sound: bool) {
         });
         let ptr = Box::into_raw(toast);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
-        position(hwnd);
+        position(hwnd, location, custom_x, custom_y);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), FULL_ALPHA, LWA_ALPHA);
         let _ = InvalidateRect(Some(hwnd), None, true);
@@ -190,13 +198,20 @@ pub fn find() -> HWND {
     unsafe { FindWindowW(w!("ClipsmithToast"), PCWSTR::null()).unwrap_or_default() }
 }
 
-unsafe fn position(hwnd: HWND) {
+unsafe fn position(hwnd: HWND, location: &str, custom_x: i32, custom_y: i32) {
     let mut rect = RECT::default();
     if GetClientRect(GetDesktopWindow(), &mut rect).is_err() {
         return;
     }
-    let x = rect.right - W - MARGIN;
-    let y = MARGIN;
+    let max_x = (rect.right - W).max(0);
+    let max_y = (rect.bottom - H).max(0);
+    let (x, y) = match location {
+        "top_left" => (MARGIN.min(max_x), MARGIN.min(max_y)),
+        "bottom_left" => (MARGIN.min(max_x), (rect.bottom - H - MARGIN).max(0)),
+        "bottom_right" => ((rect.right - W - MARGIN).max(0), (rect.bottom - H - MARGIN).max(0)),
+        "custom" => (custom_x.clamp(0, max_x), custom_y.clamp(0, max_y)),
+        _ => ((rect.right - W - MARGIN).max(0), MARGIN.min(max_y)),
+    };
     let _ = SetWindowPos(hwnd, Some(HWND_TOP), x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
 }
 

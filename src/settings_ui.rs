@@ -52,9 +52,12 @@ const ID_MIC_GAIN: i32 = 123;
 const ID_AUDIO_KBPS: i32 = 124;
 const ID_OUT: i32 = 130;
 const ID_BROWSE: i32 = 131;
+const ID_TOAST_POSITION: i32 = 132;
+const ID_TOAST_X: i32 = 133;
+const ID_TOAST_Y: i32 = 134;
 
 const CLIENT_W: i32 = 486;
-const CLIENT_H: i32 = 604;
+const CLIENT_H: i32 = 700;
 
 /// Posted to the tray window when this window goes away. Sending a message
 /// instead of calling back into `App` keeps the two window procedures from
@@ -79,6 +82,9 @@ struct Controls {
     mic_gain: HWND,
     audio_kbps: HWND,
     out: HWND,
+    toast_position: HWND,
+    toast_x: HWND,
+    toast_y: HWND,
     autostart: HWND,
 }
 
@@ -585,8 +591,25 @@ unsafe fn build(form: &mut Form, hwnd: HWND) {
         f,
     );
 
-    button(hwnd, "Save", ID_SAVE, 274, 564, 90, 28, true, f);
-    button(hwnd, "Cancel", ID_CANCEL, 374, 564, 90, 28, false, f);
+    group(hwnd, "Notifications", 12, 558, 462, 86, f);
+    label(hwnd, "Toast position", 26, 584, 78, 18, f);
+    form.c.toast_position = combo(hwnd, ID_TOAST_POSITION, 108, 581, 150, f);
+    label(hwnd, "X", 270, 584, 16, 18, f);
+    form.c.toast_x = edit(hwnd, &s.toast_x.to_string(), ID_TOAST_X, 288, 581, 54, 23, f);
+    label(hwnd, "Y", 352, 584, 16, 18, f);
+    form.c.toast_y = edit(hwnd, &s.toast_y.to_string(), ID_TOAST_Y, 370, 581, 54, 23, f);
+    label(
+        hwnd,
+        "Custom X/Y are pixels from the screen's upper-left corner.",
+        26,
+        612,
+        430,
+        18,
+        f,
+    );
+
+    button(hwnd, "Save", ID_SAVE, 274, 660, 90, 28, true, f);
+    button(hwnd, "Cancel", ID_CANCEL, 374, 660, 90, 28, false, f);
 
     // --- populate ---------------------------------------------------------
     combo_add(form.c.codec, "HEVC (H.265)");
@@ -633,6 +656,24 @@ unsafe fn build(form: &mut Form, hwnd: HWND) {
         _ => 0,
     };
     combo_select(form.c.capture, capture_index);
+
+    for position in [
+        "Top right",
+        "Top left",
+        "Bottom right",
+        "Bottom left",
+        "Custom coordinates",
+    ] {
+        combo_add(form.c.toast_position, position);
+    }
+    let toast_position_index = match s.toast_position.as_str() {
+        "top_left" => 1,
+        "bottom_right" => 2,
+        "bottom_left" => 3,
+        "custom" => 4,
+        _ => 0,
+    };
+    combo_select(form.c.toast_position, toast_position_index);
 
     set_check(form.c.game, s.audio_game);
     set_check(form.c.mic, s.audio_mic);
@@ -745,6 +786,20 @@ unsafe fn collect(form: &Form) -> Result<Settings, String> {
     s.out_dir = text_of(form.c.out).trim().to_string();
     if s.out_dir.is_empty() {
         return Err("Choose a folder for clips.".into());
+    }
+
+    s.toast_position = match combo_index(form.c.toast_position) {
+        1 => "top_left",
+        2 => "bottom_right",
+        3 => "bottom_left",
+        4 => "custom",
+        _ => "top_right",
+    }
+    .into();
+    s.toast_x = parse_num(text_of(form.c.toast_x), "Custom toast X")?;
+    s.toast_y = parse_num(text_of(form.c.toast_y), "Custom toast Y")?;
+    if !(0..=32_767).contains(&s.toast_x) || !(0..=32_767).contains(&s.toast_y) {
+        return Err("Custom toast coordinates must be between 0 and 32767 pixels.".into());
     }
 
     s.autostart = check_state(form.c.autostart);

@@ -35,8 +35,8 @@ Double-clicking the tray icon saves the full clip.
 Settings are stored in `%APPDATA%\clipsmith\config.toml` and are edited from the
 tray menu. Every value is clamped on load, so a hand-edited typo cannot produce
 a zero-length buffer or a broken encoder configuration. Changing anything that
-affects capture or encoding restarts the worker; changing only the output folder
-or the hotkeys applies immediately.
+affects capture or encoding restarts the worker; changing only the output folder,
+hotkeys, or notification position applies immediately.
 
 | Key | Default | Notes |
 | --- | --- | --- |
@@ -57,6 +57,8 @@ or the hotkeys applies immediately.
 | `out_dir` | `F:\clips` | Created on the first save |
 | `hotkey_save` | `Ctrl+Alt+F10` | Bare keys like `F8` work too; keys reserved by Windows need a modifier |
 | `hotkey_short` | `Ctrl+Alt+F9` | Must differ from the main hotkey |
+| `toast_position` | `"top_right"` | `top_left`, `top_right`, `bottom_left`, `bottom_right`, or `custom` |
+| `toast_x`, `toast_y` | `24`, `24` | Custom toast position in pixels from the screen's upper-left |
 | `autostart` | `true` | Start the buffer when the app launches |
 
 The log lives in `%APPDATA%\clipsmith\clipsmith.log` (rotated at 2 MB).
