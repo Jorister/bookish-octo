@@ -304,25 +304,69 @@ fn legacy_config_path() -> Option<PathBuf> {
     Some(dir.join("config.toml"))
 }
 
+/// Ceiling for the log file. Once a line would push the file past this, the
+/// oldest lines are dropped so it keeps rolling at roughly this size.
+pub const LOG_MAX_BYTES: usize = 200_000;
+
+/// The UI thread, the recorder thread and save threads all write the log. One
+/// lock keeps a rolling rewrite from racing an append.
+static LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Keep the newest whole lines of `data` that fit in `max` bytes.
+///
+/// Cutting at a newline keeps the result valid UTF-8 (lines are written as
+/// whole `str`s) and means the file never starts mid-line.
+fn tail_lines(data: &[u8], max: usize) -> &[u8] {
+    if data.len() <= max {
+        return data;
+    }
+    let start = data.len() - max;
+    match data[start..].iter().position(|&b| b == b'\n') {
+        Some(offset) => &data[start + offset + 1..],
+        None => &[],
+    }
+}
+
 /// Append one line to the rolling log. Deliberately best-effort: logging must
 /// never be the reason recording fails.
+///
+/// The file is capped at [`LOG_MAX_BYTES`]. When it fills up the oldest lines
+/// are discarded rather than the whole file: after a crash or a capture
+/// problem, the recent lines are the only ones worth reading.
 pub fn log_line(msg: &str) {
+    let _guard = LOG_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let Some(dir) = data_dir() else { return };
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join("vidyaclips.log");
-    let too_big = std::fs::metadata(&path)
-        .map(|m| m.len() > 2_000_000)
-        .unwrap_or(false);
-    if too_big {
+
+    let line = format!("{msg}\n");
+    let current = std::fs::metadata(&path)
+        .map(|m| m.len() as usize)
+        .unwrap_or(0);
+    if current + line.len() > LOG_MAX_BYTES {
+        let keep = LOG_MAX_BYTES.saturating_sub(line.len());
+        if let Ok(existing) = std::fs::read(&path) {
+            let mut rolled = Vec::with_capacity(keep + line.len());
+            rolled.extend_from_slice(tail_lines(&existing, keep));
+            rolled.extend_from_slice(line.as_bytes());
+            if std::fs::write(&path, rolled).is_ok() {
+                return;
+            }
+        }
+        // The old file could not be read or rewritten; start a fresh one rather
+        // than letting it grow without bound.
         let _ = std::fs::remove_file(&path);
     }
+
+    use std::io::Write;
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(&path)
     {
-        use std::io::Write;
-        let _ = writeln!(f, "{}", msg);
+        let _ = f.write_all(line.as_bytes());
     }
 }
 
@@ -558,5 +602,32 @@ mod tests {
         assert_eq!(cfg.width % 2, 0);
         assert_eq!(cfg.height % 2, 0);
         assert_eq!(cfg.bitrate, 30_000_000);
+    }
+
+    #[test]
+    fn log_keeps_the_newest_lines_when_it_rolls() {
+        let mut data = Vec::new();
+        for i in 0..2_000 {
+            data.extend_from_slice(format!("line {i}\n").as_bytes());
+        }
+        let trimmed = tail_lines(&data, 100);
+        assert!(trimmed.len() <= 100, "{} bytes", trimmed.len());
+        assert!(trimmed.starts_with(b"line "), "starts mid-line");
+        assert_eq!(trimmed.last(), Some(&b'\n'), "ends mid-line");
+        assert!(trimmed.ends_with(b"line 1999\n"), "newest line lost");
+    }
+
+    #[test]
+    fn log_trimming_never_leaves_a_partial_line() {
+        let data = b"aaaa\nbbbb\ncccc\n";
+        // 9 bytes would cut into "bbbb"; the whole partial line is dropped.
+        assert_eq!(tail_lines(data, 9), b"cccc\n");
+        assert_eq!(tail_lines(data, 100), data);
+        assert!(tail_lines(data, 0).is_empty());
+    }
+
+    #[test]
+    fn log_line_cap_is_two_hundred_kilobytes() {
+        assert_eq!(LOG_MAX_BYTES, 200_000);
     }
 }
