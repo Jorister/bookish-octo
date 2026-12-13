@@ -243,7 +243,6 @@ impl Drop for Capture {
 /// drain whatever is queued. They only differ in how a frame is obtained.
 pub struct Source {
     inner: Inner,
-    size: (u32, u32),
 }
 
 enum Inner {
@@ -282,10 +281,8 @@ impl Source {
         monitor: HMONITOR,
     ) -> Result<Self> {
         let cap = Capture::monitor(device, monitor).context("Windows Graphics Capture")?;
-        let size = cap.size();
         Ok(Self {
             inner: Inner::Wgc(cap),
-            size,
         })
     }
 
@@ -294,10 +291,8 @@ impl Source {
         monitor: HMONITOR,
     ) -> Result<Self> {
         let dup = crate::dup::DesktopDuplication::open(device, monitor)?;
-        let size = dup.size();
         Ok(Self {
             inner: Inner::Dup { dup, pending: None },
-            size,
         })
     }
 
@@ -309,8 +304,14 @@ impl Source {
         }
     }
 
+    /// Current frame size. Desktop Duplication can come back at a different
+    /// resolution after a mode change, so this is asked every loop pass instead
+    /// of being cached when the source was created.
     pub fn size(&self) -> (u32, u32) {
-        self.size
+        match &self.inner {
+            Inner::Wgc(cap) => cap.size(),
+            Inner::Dup { dup, .. } => dup.size(),
+        }
     }
 
     /// Block until a frame may be available.

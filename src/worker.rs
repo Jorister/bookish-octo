@@ -141,6 +141,13 @@ impl Worker {
         self.tx.send(Command::Save { secs, path }).is_ok()
     }
 
+    /// True once the recorder thread is gone. The UI uses this so a thread that
+    /// died without reporting (a panic inside native code, for example) cannot
+    /// leave the tray claiming to record.
+    pub fn finished(&self) -> bool {
+        self.join.as_ref().map(|j| j.is_finished()).unwrap_or(true)
+    }
+
     pub fn stop(&mut self) {
         let _ = self.tx.send(Command::Stop);
         if let Some(join) = self.join.take() {
@@ -178,6 +185,7 @@ fn record_loop(
         Source::monitor(&rec.gpu.device, monitor.hmonitor(), capture).context("start capture")?;
     let (sw, sh) = cap.size();
     rec.set_source_size(sw, sh)?;
+    let (mut source_w, mut source_h) = (sw, sh);
     log_line(&format!("capture backend: {}", cap.backend()));
 
     notify.post(UiEvent::Started {
@@ -217,6 +225,18 @@ fn record_loop(
                 }
                 Err(TryRecvError::Empty) => break,
             }
+        }
+
+        // A mode switch (a game going fullscreen, a resolution change) gives the
+        // capture source a new frame size. Rebuild the converter's input pool
+        // first: a copy between textures of different sizes silently does
+        // nothing, which would freeze the picture while still "recording".
+        let (w, h) = cap.size();
+        if (w, h) != (source_w, source_h) {
+            rec.set_source_size(w, h)?;
+            source_w = w;
+            source_h = h;
+            log_line(&format!("capture: source is now {w}x{h}"));
         }
 
         let signalled = cap.wait(20)?;

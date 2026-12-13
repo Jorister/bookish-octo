@@ -426,6 +426,30 @@ impl App {
         for event in self.notifier.drain() {
             self.handle_event(event);
         }
+
+        // A recorder thread normally reports its own error before it exits. If it
+        // vanished without one (panic in native code, for example), say so and
+        // switch the tray back to "stopped" instead of showing a stale status
+        // and silently dropping save requests.
+        if self.worker.as_ref().map(|w| w.finished()).unwrap_or(false) {
+            // Handle the error event that may already be queued, then re-check:
+            // that path already explains what happened.
+            for event in self.notifier.drain() {
+                self.handle_event(event);
+            }
+            if self.worker.as_ref().map(|w| w.finished()).unwrap_or(false) {
+                self.worker = None;
+                self.status = None;
+                self.saves_in_flight = 0;
+                log_line("recording stopped: recorder thread exited unexpectedly");
+                self.balloon(
+                    "Recording stopped",
+                    "The recorder thread exited unexpectedly. See the log, then start the buffer again.",
+                    true,
+                );
+                self.refresh_tip();
+            }
+        }
     }
 
     fn handle_event(&mut self, event: UiEvent) {
