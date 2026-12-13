@@ -334,7 +334,8 @@ unsafe fn paint(hdc: HDC, toast: &Toast) {
     let old_font = SelectObject(hdc, HGDIOBJ(toast.font_title.0));
     let _ = SetBkMode(hdc, TRANSPARENT);
     let _ = SetTextColor(hdc, rgb(148, 157, 168));
-    let title_wide = truncate_to_width(hdc, &toast.title.chars().collect::<Vec<_>>());
+    let title: Vec<char> = toast.title.chars().collect();
+    let title_wide: Vec<u16> = truncate_to_width(hdc, &title).encode_utf16().collect();
     let _ = TextOutW(hdc, text_x, 17, &title_wide);
 
     let old_font2 = SelectObject(hdc, HGDIOBJ(toast.font_detail.0));
