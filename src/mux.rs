@@ -137,6 +137,19 @@ fn avcc(sps: &[u8], pps: &[u8]) -> Vec<u8> {
     b
 }
 
+/// ISO BMFF `colr` (`nclx`) box for SDR BT.709, studio-range video.
+fn colr_bt709_limited() -> Vec<u8> {
+    let mut b = Vec::with_capacity(19);
+    let pos = begin(&mut b, b"colr");
+    b.extend_from_slice(b"nclx");
+    b.extend_from_slice(&u16be(1)); // colour primaries: BT.709
+    b.extend_from_slice(&u16be(1)); // transfer characteristics: BT.709
+    b.extend_from_slice(&u16be(1)); // matrix coefficients: BT.709
+    b.push(0); // full_range_flag = 0 (limited range), reserved bits = 0
+    end(&mut b, pos);
+    b
+}
+
 fn hvcc(vps: &[u8], sps: &[u8], pps: &[u8]) -> Vec<u8> {
     // profile_tier_level lives at NAL offset 3 (2-byte header + 1 byte of SPS
     // params). Everything below mirrors ISO/IEC 14496-15 8.3.3.1.
@@ -420,6 +433,7 @@ fn page_trak(
                                 b.extend_from_slice(&hvcc(vps, sps, pps))
                             }
                         }
+                        b.extend_from_slice(&colr_bt709_limited());
                         end(b, entry);
                     });
 
@@ -680,6 +694,11 @@ mod tests {
         assert_eq!(&data[moov_at + 4..moov_at + 8], b"moov");
 
         // stco body: version/flags(4) count(4) offset(4)
+        let colr = data.windows(4).position(|w| w == b"colr").unwrap();
+        assert_eq!(&data[colr + 4..colr + 8], b"nclx");
+        assert_eq!(&data[colr + 8..colr + 14], &[0, 1, 0, 1, 0, 1]);
+        assert_eq!(data[colr + 14], 0, "SDR video uses limited range");
+
         let stco = data.windows(4).position(|w| w == b"stco").unwrap();
         let count = u32::from_be_bytes(data[stco + 8..stco + 12].try_into().unwrap());
         let offset = u32::from_be_bytes(data[stco + 12..stco + 16].try_into().unwrap());
