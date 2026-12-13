@@ -15,8 +15,9 @@ costs a few percent of the GPU and about 170 MB of RAM for a 30 second buffer.
    build it with `cargo build --release --bin vidyaclips`.
 2. Run `VidyaClips.exe`. A tray icon appears and the buffer starts.
 3. Play in **windowed** or **borderless/windowed fullscreen** mode.
-4. Press `Ctrl+Alt+F10` to save the last 30 seconds, `Ctrl+Alt+F9` for the last
-   15. A toast shows the saved clip's name and size.
+4. Press the recording hotkey (`Ctrl+Alt+F10` by default) to save the last 30
+   seconds, or the short hotkey (`Ctrl+Alt+F9`) for the last 15. Both are
+   configurable in Settings. A toast shows the saved clip's name and size.
 
 Clips land in `F:\clips` by default. Left- or right-click the tray icon for:
 
@@ -63,7 +64,9 @@ hotkeys, or notification position applies immediately.
 | `toast_x`, `toast_y` | `24`, `24` | Custom toast position in pixels from the screen's upper-left |
 | `autostart` | `true` | Start the buffer when the app launches |
 
-The log lives in `%APPDATA%\vidyaclips\vidyaclips.log` (rotated at 2 MB).
+The log lives in `%APPDATA%\vidyaclips\vidyaclips.log`. It is capped at 200 kB:
+once it fills up, the oldest lines are dropped so the most recent entries — the
+ones that explain a problem — are always there.
 
 To start VidyaClips at login, put a shortcut to `vidyaclips.exe` in
 `shell:startup`.
