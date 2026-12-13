@@ -190,7 +190,8 @@ pub fn run_gui() {
 impl App {
     fn startup(&mut self) {
         log_line(&format!(
-            "vidyaclips started ({} {} fps, {} Mbps, {} s buffer)",
+            "vidyaclips {} started ({} {} fps, {} Mbps, {} s buffer)",
+            env!("CARGO_PKG_VERSION"),
             self.settings.codec,
             self.settings.fps,
             self.settings.bitrate_mbps,

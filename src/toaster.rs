@@ -48,6 +48,12 @@ const MAX_DETAIL_LINES: usize = 2;
 /// `WDA_EXCLUDEFROMCAPTURE` from winuser.h (Windows 10 2004 and later): the
 /// window is left out of screen captures instead of being drawn into them.
 const WDA_EXCLUDEFROMCAPTURE: WINDOW_DISPLAY_AFFINITY = WINDOW_DISPLAY_AFFINITY(0x0000_0011);
+/// The pre-2004 value: supported everywhere, but it paints a black rectangle
+/// into the capture instead of leaving nothing behind.
+const WDA_MONITOR: WINDOW_DISPLAY_AFFINITY = WINDOW_DISPLAY_AFFINITY(0x0000_0001);
+/// What Windows ended up doing is reported once per run: the answer cannot
+/// change while the process lives, and this is the line a bug report needs.
+static AFFINITY_REPORTED: AtomicBool = AtomicBool::new(false);
 const LIFETIME_MS: u64 = 4000;
 /// Fade-out duration before the window is destroyed.
 const FADE_MS: u64 = 350;
@@ -142,24 +148,27 @@ pub fn show(
             Ok(h) => h,
             Err(_) => {
                 // No window means no Toast owner, so release the fonts here.
-                if !font_title.0.is_null() {
-                    let _ = DeleteObject(HGDIOBJ(font_title.0));
-                }
-                if !font_detail.0.is_null() {
-                    let _ = DeleteObject(HGDIOBJ(font_detail.0));
-                }
+                release_fonts(font_title, font_detail);
                 return;
             }
         };
         // The recorder reads the desktop back through Desktop Duplication, so
-        // anything on screen is part of the buffer: a toast shown right after a
-        // save would otherwise be baked into the next clip taken a few seconds
-        // later. Display affinity hides this window from every capture path.
-        if SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_err() {
-            crate::config::log_line(
-                "toast: this Windows version cannot hide the toast from screen capture",
-            );
+        // anything on screen ends up in the buffer and shows up in a clip taken
+        // a few seconds later. Display affinity is the only way to keep this
+        // window out of it, and only WDA_EXCLUDEFROMCAPTURE leaves no trace.
+        // A clean clip is worth more than the notification, so a toast that
+        // Windows cannot fully hide is not shown at all.
+        let (affinity, failure) = hide_from_capture(hwnd);
+        if affinity != WDA_EXCLUDEFROMCAPTURE.0 {
+            release_fonts(font_title, font_detail);
+            let _ = DestroyWindow(hwnd);
+            report_affinity(affinity, failure.as_deref());
+            if sound {
+                play_click();
+            }
+            return;
         }
+        report_affinity(affinity, None);
 
         let toast = Box::new(Toast {
             title: title.to_string(),
@@ -174,6 +183,9 @@ pub fn show(
         position(hwnd, location, custom_x, custom_y, height);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), FULL_ALPHA, LWA_ALPHA);
+        // Showing a layered window can drop the affinity again on some builds;
+        // it was verified above, so this is just putting it back.
+        let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
         let _ = InvalidateRect(Some(hwnd), None, true);
 
         // Close timer: posts back to the tray window, which owns everything.
@@ -192,6 +204,57 @@ pub fn show(
         if sound {
             play_click();
         }
+    }
+}
+
+/// Keep a window out of every screen capture and report what actually stuck.
+/// The return value is the affinity Windows read back (0 when neither value
+/// could be applied), plus the error from the first attempt, if any.
+fn hide_from_capture(hwnd: HWND) -> (u32, Option<String>) {
+    unsafe {
+        let mut failure = None;
+        for affinity in [WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR] {
+            match SetWindowDisplayAffinity(hwnd, affinity) {
+                Ok(()) => {
+                    // The call can report success and still not stick, so ask
+                    // Windows what the window is actually protected with. The
+                    // out-parameter is a plain DWORD, not the newtype above.
+                    let mut applied = 0u32;
+                    if GetWindowDisplayAffinity(hwnd, &mut applied).is_ok()
+                        && applied == affinity.0
+                    {
+                        return (applied, None);
+                    }
+                }
+                Err(e) => failure = failure.or_else(|| Some(format!("{e}"))),
+            }
+        }
+        (0, failure)
+    }
+}
+
+fn report_affinity(affinity: u32, failure: Option<&str>) {
+    if AFFINITY_REPORTED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let line = if affinity == WDA_EXCLUDEFROMCAPTURE.0 {
+        "toast: excluded from screen capture (affinity 0x11)".to_string()
+    } else {
+        let detail = failure.map(|e| format!(", {e}")).unwrap_or_default();
+        format!(
+            "toast: not shown, this Windows cannot hide it from screen capture \
+             (affinity 0x{affinity:02x}{detail})"
+        )
+    };
+    crate::config::log_line(&line);
+}
+
+unsafe fn release_fonts(font_title: HFONT, font_detail: HFONT) {
+    if !font_title.0.is_null() {
+        let _ = DeleteObject(HGDIOBJ(font_title.0));
+    }
+    if !font_detail.0.is_null() {
+        let _ = DeleteObject(HGDIOBJ(font_detail.0));
     }
 }
 
