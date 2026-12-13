@@ -34,8 +34,7 @@ The hotkeys save clips directly; either tray-icon click opens the menu.
 ## Settings
 
 Settings are stored in `%APPDATA%\vidyaclips\config.toml` and are edited from the
-tray menu. On upgrade, existing settings and logs are copied from the old
-`%APPDATA%\clipsmith` folder. Every value is clamped on load, so a hand-edited
+tray menu. Every value is clamped on load, so a hand-edited
 typo cannot produce a zero-length buffer or a broken encoder configuration.
 Changing anything that
 affects capture or encoding restarts the worker; changing only the output folder,
