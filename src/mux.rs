@@ -673,7 +673,7 @@ mod tests {
 
     #[test]
     fn chunk_offset_points_at_mdat_payload() {
-        let path = std::env::temp_dir().join("clipsmith_mux_offset_test.mp4");
+        let path = std::env::temp_dir().join("vidyaclips_mux_offset_test.mp4");
         let info = VideoTrackInfo {
             width: 1920,
             height: 1080,
@@ -713,7 +713,7 @@ mod tests {
     #[test]
     fn durations_follow_pts_not_fixed_frame_time() {
         // Second gap is 366_667, third sample keeps its own duration.
-        let path = std::env::temp_dir().join("clipsmith_mux_stts_test.mp4");
+        let path = std::env::temp_dir().join("vidyaclips_mux_stts_test.mp4");
         let info = VideoTrackInfo {
             width: 1920,
             height: 1080,

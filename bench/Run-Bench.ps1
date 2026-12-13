@@ -1,12 +1,12 @@
 # Run-Bench.ps1
 #
-# Real-world replay-buffer comparison: Clipsmith vs OBS Studio, run against
+# Real-world replay-buffer comparison: VidyaClips vs OBS Studio, run against
 # Fortnite on this machine.
 #
 # What it does, in one unattended run:
-#   1. checks Fortnite is running and OBS/Clipsmith are not
+#   1. checks Fortnite is running and OBS/VidyaClips are not
 #   2. temporarily enables the OBS websocket and backs up all touched config
-#   3. runs a warmup period, then three capture phases (baseline / OBS / Clipsmith)
+#   3. runs a warmup period, then three capture phases (baseline / OBS / VidyaClips)
 #   4. records Fortnite frame times with PresentMon during each phase
 #   5. samples CPU + per-engine GPU usage of the game and the recorder at 1 Hz
 #   6. measures replay-save latency (3 saves per recorder) and probes the clips
@@ -15,7 +15,7 @@
 # Requirements:
 #   * Fortnite in windowed fullscreen at 1920x1080, 120 fps cap, already in a
 #     match / creative island (menus are capped at 60 fps and poison the data).
-#   * OBS and Clipsmith closed.
+#   * OBS and VidyaClips closed.
 #   * PresentMon.exe in the data root (see bench/README.md).
 #
 # Example:
@@ -23,15 +23,15 @@
 #
 #   -Seconds 180        length of each measured phase
 #   -WarmupSeconds 60   unrecorded warmup before phase 1
-#   -Phases baseline,obs,clipsmith
+#   -Phases baseline,obs,vidyaclips
 
 [CmdletBinding()]
 param(
     [int]$Seconds = 180,
     [int]$WarmupSeconds = 60,
     [int]$BufferFillSeconds = 40,
-    [string]$Root = 'F:\temp\opencode\clipsmith-bench',
-    [string[]]$Phases = @('baseline', 'obs', 'clipsmith'),
+    [string]$Root = 'F:\temp\opencode\vidyaclips-bench',
+    [string[]]$Phases = @('baseline', 'obs', 'vidyaclips'),
     [int]$SaveCount = 3,
     [int]$SaveSpacingSeconds = 8,
     [switch]$SkipPresentMon,
@@ -44,17 +44,17 @@ $ProgressPreference = 'SilentlyContinue'
 
 if ($SelfTest) {
     # Dry run: validate the OBS profile, the websocket save path and a real
-    # Clipsmith save against the desktop. No game and no PresentMon needed.
+    # VidyaClips save against the desktop. No game and no PresentMon needed.
     if (-not $PSBoundParameters.ContainsKey('Seconds')) { $Seconds = 15 }
     if (-not $PSBoundParameters.ContainsKey('WarmupSeconds')) { $WarmupSeconds = 0 }
     if (-not $PSBoundParameters.ContainsKey('BufferFillSeconds')) { $BufferFillSeconds = 15 }
-    if (-not $PSBoundParameters.ContainsKey('Phases')) { $Phases = @('obs', 'clipsmith') }
+    if (-not $PSBoundParameters.ContainsKey('Phases')) { $Phases = @('obs', 'vidyaclips') }
     if (-not $PSBoundParameters.ContainsKey('SaveCount')) { $SaveCount = 1 }
     $SkipPresentMon = $true
 }
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
-$ClipsmithExe = Join-Path $RepoRoot 'target\release\clipsmith.exe'
+$VidyaClipsExe = Join-Path $RepoRoot 'target\release\vidyaclips.exe'
 $ObsExe = 'C:\Program Files\obs-studio\bin\64bit\obs64.exe'
 $Ffprobe = 'C:\ffmpeg\ffprobe.exe'
 $PresentMonExe = Join-Path $Root 'PresentMon.exe'
@@ -63,14 +63,14 @@ $AppDataObs = Join-Path $env:APPDATA 'obs-studio'
 $ObsGlobalIni = Join-Path $AppDataObs 'global.ini'
 $ObsWsConfig = Join-Path $AppDataObs 'plugin_config\obs-websocket\config.json'
 $ObsLogsDir = Join-Path $AppDataObs 'logs'
-$ObsProfile = 'clipsmith_bench'
-$ObsCollection = 'Clipsmith Bench'
+$ObsProfile = 'vidyaclips_bench'
+$ObsCollection = 'VidyaClips Bench'
 $ObsOutDir = Join-Path $Root 'obs'
 
-$ClipsmithDir = Join-Path $env:APPDATA 'clipsmith'
-$ClipsmithConfig = Join-Path $ClipsmithDir 'config.toml'
-$ClipsmithLog = Join-Path $ClipsmithDir 'clipsmith.log'
-$ClipsmithOutDir = Join-Path $Root 'clipsmith'
+$VidyaClipsDir = Join-Path $env:APPDATA 'vidyaclips'
+$VidyaClipsConfig = Join-Path $VidyaClipsDir 'config.toml'
+$VidyaClipsLog = Join-Path $VidyaClipsDir 'vidyaclips.log'
+$VidyaClipsOutDir = Join-Path $Root 'vidyaclips'
 
 $FortniteExeName = 'FortniteClient-Win64-Shipping'
 $FortniteConfig = Join-Path $env:LOCALAPPDATA 'FortniteGame\Saved\Config\WindowsClient\GameUserSettings.ini'
@@ -80,7 +80,7 @@ $SampleDir = Join-Path $Root 'sampling'
 $LogDir = Join-Path $Root 'logs'
 $BackupDir = Join-Path $Root ('backup\' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
 
-foreach ($d in @($Root, $PmDir, $SampleDir, $LogDir, $ObsOutDir, $ClipsmithOutDir, $BackupDir)) {
+foreach ($d in @($Root, $PmDir, $SampleDir, $LogDir, $ObsOutDir, $VidyaClipsOutDir, $BackupDir)) {
     New-Item -ItemType Directory -Force -Path $d | Out-Null
 }
 
@@ -104,7 +104,7 @@ function Get-NewestObsLog {
         Sort-Object LastWriteTime -Descending | Select-Object -First 1
 }
 
-function Send-HotkeyClipsmith {
+function Send-HotkeyVidyaClips {
     Add-Type -Name U32 -Namespace Bench -MemberDefinition @'
 [DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, System.UIntPtr dwExtraInfo);
 '@ -ErrorAction SilentlyContinue
@@ -432,13 +432,13 @@ function Get-MediaInfo {
 # ---------------------------------------------------------------------------
 
 Write-Host ''
-Write-Host '=== Clipsmith vs OBS replay-buffer benchmark ===' -ForegroundColor Cyan
+Write-Host '=== VidyaClips vs OBS replay-buffer benchmark ===' -ForegroundColor Cyan
 if ($SelfTest) {
     Write-Host 'SELF-TEST: no game, no PresentMon; validates both recorders on the desktop.' -ForegroundColor Yellow
 }
 Write-Host "Phases: $($Phases -join ' -> ')  |  $Seconds s each  |  warmup $WarmupSeconds s" -ForegroundColor Cyan
 
-foreach ($required in @($ClipsmithExe, $ObsExe, $Ffprobe)) {
+foreach ($required in @($VidyaClipsExe, $ObsExe, $Ffprobe)) {
     if (-not (Test-Path $required)) { throw "missing required file: $required" }
 }
 
@@ -454,8 +454,8 @@ if (-not $SelfTest) {
 
 $runningObs = Get-Process -Name obs64 -ErrorAction SilentlyContinue
 if ($runningObs) { throw 'OBS is already running. Close it so the benchmark controls it.' }
-$runningClipsmith = Get-Process -Name clipsmith -ErrorAction SilentlyContinue
-if ($runningClipsmith) { throw 'Clipsmith is already running. Close it so the benchmark controls it.' }
+$runningVidyaClips = Get-Process -Name vidyaclips -ErrorAction SilentlyContinue
+if ($runningVidyaClips) { throw 'VidyaClips is already running. Close it so the benchmark controls it.' }
 
 if (-not $SelfTest -and (Test-Path $FortniteConfig)) {
     $cfg = Get-Content $FortniteConfig
@@ -499,12 +499,12 @@ if (-not $SkipPresentMon) {
 # ---------------------------------------------------------------------------
 
 $backup = @{}
-foreach ($name in @('global', 'websocket', 'clipsmith')) {
+foreach ($name in @('global', 'websocket', 'vidyaclips')) {
     $backup[$name] = @{ path = $null; existed = $false; copy = $null }
 }
 $backup.global.path = $ObsGlobalIni
 $backup.websocket.path = $ObsWsConfig
-$backup.clipsmith.path = $ClipsmithConfig
+$backup.vidyaclips.path = $VidyaClipsConfig
 if (Test-Path $ObsGlobalIni) {
     $backup.global.existed = $true
     $backup.global.copy = Join-Path $BackupDir 'obs-global.ini'
@@ -515,10 +515,10 @@ if (Test-Path $ObsWsConfig) {
     $backup.websocket.copy = Join-Path $BackupDir 'obs-websocket-config.json'
     Copy-Item $ObsWsConfig $backup.websocket.copy -Force
 }
-if (Test-Path $ClipsmithConfig) {
-    $backup.clipsmith.existed = $true
-    $backup.clipsmith.copy = Join-Path $BackupDir 'clipsmith-config.toml'
-    Copy-Item $ClipsmithConfig $backup.clipsmith.copy -Force
+if (Test-Path $VidyaClipsConfig) {
+    $backup.vidyaclips.existed = $true
+    $backup.vidyaclips.copy = Join-Path $BackupDir 'vidyaclips-config.toml'
+    Copy-Item $VidyaClipsConfig $backup.vidyaclips.copy -Force
 }
 
 try {
@@ -536,7 +536,7 @@ if ($backup.websocket.existed) {
     Write-Utf8NoBom -Path $ObsWsConfig -Text (@{ server_enabled = $true; auth_required = $false; server_port = 4455; alerts_enabled = $false; first_load = $false } | ConvertTo-Json)
 }
 
-# Clipsmith config for the benchmark (CBR to match OBS, same buffer length).
+# VidyaClips config for the benchmark (CBR to match OBS, same buffer length).
 $benchToml = @"
 clip_secs = 30.0
 short_clip_secs = 15.0
@@ -554,15 +554,15 @@ audio_mic = false
 game_gain = 1.0
 mic_gain = 1.0
 audio_kbps = 192
-out_dir = "$($ClipsmithOutDir -replace '\\','/')"
+out_dir = "$($VidyaClipsOutDir -replace '\\','/')"
 hotkey_save = "Ctrl+Alt+F10"
 hotkey_short = "Ctrl+Alt+F9"
 autostart = true
 "@
-Write-Utf8NoBom -Path $ClipsmithConfig -Text $benchToml
+Write-Utf8NoBom -Path $VidyaClipsConfig -Text $benchToml
 
 # Fresh outputs for this run (only inside our own directories).
-foreach ($dir in @($ObsOutDir, $ClipsmithOutDir, $PmDir, $SampleDir)) {
+foreach ($dir in @($ObsOutDir, $VidyaClipsOutDir, $PmDir, $SampleDir)) {
     Get-ChildItem $dir -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
 }
 
@@ -632,34 +632,34 @@ if ($WarmupSeconds -gt 0) {
                 $stage.extra['obs_log'] = $logFile.FullName
                 Write-Host "  OBS replay buffer active (HEVC CBR $($enc.bitrate) kbps, keyint $($enc.keyint)); filling $BufferFillSeconds s..."
                 Start-Sleep -Seconds $BufferFillSeconds
-            } elseif ($phase -eq 'clipsmith') {
+            } elseif ($phase -eq 'vidyaclips') {
                 $logStart = 0
-                if (Test-Path $ClipsmithLog) { $logStart = (Get-Content $ClipsmithLog).Count }
-                Write-Host '  starting Clipsmith...'
-                $appProc = Start-Process -FilePath $ClipsmithExe -PassThru
+                if (Test-Path $VidyaClipsLog) { $logStart = (Get-Content $VidyaClipsLog).Count }
+                Write-Host '  starting VidyaClips...'
+                $appProc = Start-Process -FilePath $VidyaClipsExe -PassThru
                 $recorderPids = @($appProc.Id)
                 $deadline = (Get-Date).AddSeconds(40)
                 $started = $false
                 while ((Get-Date) -lt $deadline -and -not $started) {
                     Start-Sleep -Milliseconds 500
-                    if (-not (Test-Path $ClipsmithLog)) { continue }
-                    $lines = @(Get-Content $ClipsmithLog)
+                    if (-not (Test-Path $VidyaClipsLog)) { continue }
+                    $lines = @(Get-Content $VidyaClipsLog)
                     $new = if ($lines.Count -gt $logStart) { $lines[$logStart..($lines.Count - 1)] } else { @() }
                     if ($new -match 'recording started') { $started = $true }
                 }
                 if (-not $started) {
-                    $tail = (Get-Content $ClipsmithLog | Select-Object -Last 15) -join "`n"
-                    throw "Clipsmith never started recording. Log tail:`n$tail"
+                    $tail = (Get-Content $VidyaClipsLog | Select-Object -Last 15) -join "`n"
+                    throw "VidyaClips never started recording. Log tail:`n$tail"
                 }
-                $allLines = @(Get-Content $ClipsmithLog)
+                $allLines = @(Get-Content $VidyaClipsLog)
                 $new = if ($allLines.Count -gt $logStart) { $allLines[$logStart..($allLines.Count - 1)] } else { @() }
                 $backendLine = $new | Select-String 'capture backend: (.+)' | Select-Object -Last 1
                 $backend = if ($backendLine) { $backendLine.Matches.Groups[1].Value } else { 'unknown' }
                 $stage.extra['backend'] = $backend
                 if ($backend -notmatch 'desktop duplication') {
-                    Write-Warning "Clipsmith is using '$backend' instead of desktop duplication; clips will show the WGC border."
+                    Write-Warning "VidyaClips is using '$backend' instead of desktop duplication; clips will show the WGC border."
                 }
-                Write-Host "  Clipsmith recording ($backend); filling $BufferFillSeconds s..."
+                Write-Host "  VidyaClips recording ($backend); filling $BufferFillSeconds s..."
                 Start-Sleep -Seconds $BufferFillSeconds
             } elseif ($phase -ne 'baseline') {
                 throw "unknown phase '$phase'"
@@ -680,16 +680,16 @@ if ($WarmupSeconds -gt 0) {
                     $stage.saves += $save
                     if ($i -lt $SaveCount) { Start-Sleep -Seconds $SaveSpacingSeconds }
                 }
-            } elseif ($phase -eq 'clipsmith' -and $appProc) {
-                Write-Host '  measuring Clipsmith replay saves...'
+            } elseif ($phase -eq 'vidyaclips' -and $appProc) {
+                Write-Host '  measuring VidyaClips replay saves...'
                 for ($i = 1; $i -le $SaveCount; $i++) {
-                    $before = if (Test-Path $ClipsmithLog) { (Get-Content $ClipsmithLog).Count } else { 0 }
-                    Send-HotkeyClipsmith
+                    $before = if (Test-Path $VidyaClipsLog) { (Get-Content $VidyaClipsLog).Count } else { 0 }
+                    Send-HotkeyVidyaClips
                     $deadline = (Get-Date).AddSeconds(20)
                     $line = $null
                     while ((Get-Date) -lt $deadline) {
                         Start-Sleep -Milliseconds 150
-                        $lines = @(Get-Content $ClipsmithLog)
+                        $lines = @(Get-Content $VidyaClipsLog)
                         if ($lines.Count -gt $before) {
                             $line = $lines[$before..($lines.Count - 1)] | Where-Object { $_ -match '^saved ' } | Select-Object -Last 1
                             if ($line) { break }
@@ -700,7 +700,7 @@ if ($WarmupSeconds -gt 0) {
                         Write-Host ("    save {0}: {1} ms -> {2}" -f $i, $save.ms, $save.path)
                         $stage.saves += $save
                     } else {
-                        throw 'Clipsmith did not log a save within 20 s (is the hotkey registered?)'
+                        throw 'VidyaClips did not log a save within 20 s (is the hotkey registered?)'
                     }
                     if ($i -lt $SaveCount) { Start-Sleep -Seconds $SaveSpacingSeconds }
                 }
@@ -754,7 +754,7 @@ if ($WarmupSeconds -gt 0) {
         if ($p -and -not $p.HasExited) { try { $p.Kill() } catch {} }
     }
     # Restore configs exactly as they were.
-    foreach ($name in @('global', 'websocket', 'clipsmith')) {
+    foreach ($name in @('global', 'websocket', 'vidyaclips')) {
         $b = $backup[$name]
         if ($b.existed -and $b.copy -and (Test-Path $b.copy)) {
             Copy-Item $b.copy $b.path -Force
@@ -785,12 +785,12 @@ $gpu = Get-CimInstance Win32_VideoController | Where-Object { $_.Name -match 'Ra
 $os = Get-CimInstance Win32_OperatingSystem | Select-Object -First 1
 $obsVersion = (Get-Item $ObsExe).VersionInfo.ProductVersion
 $ftVersion = (Get-Item (Join-Path (Split-Path $FortniteConfig -Parent) '..\..\..\..\..\..\..\Epic Games\Fortnite\FortniteGame\Binaries\Win64\FortniteClient-Win64-Shipping.exe') -ErrorAction SilentlyContinue)
-$clipsmithTime = (Get-Item $ClipsmithExe).LastWriteTime
+$vidyaclipsTime = (Get-Item $VidyaClipsExe).LastWriteTime
 
 $sb = New-Object System.Text.StringBuilder
 function Add-Line([string]$text = '') { [void]$sb.AppendLine($text) }
 
-Add-Line '# Clipsmith vs OBS Studio -- replay buffer benchmark'
+Add-Line '# VidyaClips vs OBS Studio -- replay buffer benchmark'
 Add-Line ''
 Add-Line "Run: $(Get-Date -Format 'yyyy-MM-dd HH:mm')"
 Add-Line ''
@@ -803,7 +803,7 @@ Add-Line "| GPU | $($gpu.Name) |"
 Add-Line "| Display | $($gpu.CurrentHorizontalResolution)x$($gpu.CurrentVerticalResolution) @ $($gpu.CurrentRefreshRate) Hz |"
 Add-Line "| OS | $($os.Caption) $($os.Version) |"
 Add-Line "| OBS | $obsVersion |"
-Add-Line "| Clipsmith | $ClipsmithExe (built $($clipsmithTime.ToString('yyyy-MM-dd HH:mm'))) |"
+Add-Line "| VidyaClips | $VidyaClipsExe (built $($vidyaclipsTime.ToString('yyyy-MM-dd HH:mm'))) |"
 Add-Line "| Game | Fortnite windowed fullscreen, 1920x1080, 120 fps cap |"
 Add-Line ''
 Add-Line '## Method'
@@ -811,8 +811,8 @@ Add-Line ''
 Add-Line "- One continuous Fortnite session; ${Seconds}s per phase, ${WarmupSeconds}s unrecorded warmup first."
 Add-Line "- Phase order: $($Phases -join ' -> ')."
 Add-Line '- Both recorders: HEVC, 1920x1080@120, CBR 30 Mbps, 1 s GOP, 30 s buffer, AAC 192 kbps 48 kHz stereo.'
-Add-Line '- OBS: dedicated profile/scene (`clipsmith_bench` / `Clipsmith Bench`), Display Capture, saved as `.mkv` via the built-in websocket.'
-Add-Line '- Clipsmith: desktop duplication, `.mp4`, saved with the real hotkey path.'
+Add-Line '- OBS: dedicated profile/scene (`vidyaclips_bench` / `VidyaClips Bench`), Display Capture, saved as `.mkv` via the built-in websocket.'
+Add-Line '- VidyaClips: desktop duplication, `.mp4`, saved with the real hotkey path.'
 Add-Line '- Frame pacing: PresentMon 2.6.1, frames not displayed to screen excluded, first 5 s of each phase trimmed.'
 Add-Line '- Overhead: 1 Hz `\GPU Engine(*)\Utilization Percentage` per process plus `TotalProcessorTime` deltas. CPU is % of one core.'
 Add-Line '- Saves: three consecutive 30 s saves per recorder while the buffer stayed full.'
@@ -874,37 +874,37 @@ Add-Line '## Verdict'
 Add-Line ''
 $base = $results['baseline']
 $obsR = $results['obs']
-$clipR = $results['clipsmith']
+$clipR = $results['vidyaclips']
 if ($base -and $obsR -and $clipR -and $base.presentmon -and $obsR.presentmon -and $clipR.presentmon -and -not $base.presentmon.error -and -not $obsR.presentmon.error -and -not $clipR.presentmon.error) {
     $b = $base.presentmon
     $o = $obsR.presentmon
     $c = $clipR.presentmon
-    Add-Line ('- Average FPS vs baseline: OBS {0:+0.0;-0.0}%, Clipsmith {1:+0.0;-0.0}%.' -f (($o.avg_fps / $b.avg_fps - 1) * 100), (($c.avg_fps / $b.avg_fps - 1) * 100))
-    Add-Line ('- 1% low vs baseline: OBS {0:+0.0;-0.0}%, Clipsmith {1:+0.0;-0.0}%.' -f (($o.low1_fps / $b.low1_fps - 1) * 100), (($c.low1_fps / $b.low1_fps - 1) * 100))
-    Add-Line ('- Clipsmith vs OBS: avg FPS {0:+0.0;-0.0}%, 1% low {1:+0.0;-0.0}%.' -f (($c.avg_fps / $o.avg_fps - 1) * 100), (($c.low1_fps / $o.low1_fps - 1) * 100))
+    Add-Line ('- Average FPS vs baseline: OBS {0:+0.0;-0.0}%, VidyaClips {1:+0.0;-0.0}%.' -f (($o.avg_fps / $b.avg_fps - 1) * 100), (($c.avg_fps / $b.avg_fps - 1) * 100))
+    Add-Line ('- 1% low vs baseline: OBS {0:+0.0;-0.0}%, VidyaClips {1:+0.0;-0.0}%.' -f (($o.low1_fps / $b.low1_fps - 1) * 100), (($c.low1_fps / $b.low1_fps - 1) * 100))
+    Add-Line ('- VidyaClips vs OBS: avg FPS {0:+0.0;-0.0}%, 1% low {1:+0.0;-0.0}%.' -f (($c.avg_fps / $o.avg_fps - 1) * 100), (($c.low1_fps / $o.low1_fps - 1) * 100))
 }
 $obsSaves = @($obsR.saves | Where-Object { $_ })
 $clipSaves = @($clipR.saves | Where-Object { $_ })
 if ($obsSaves.Count -and $clipSaves.Count) {
     $obsAvg = ($obsSaves | ForEach-Object { $_.ms } | Measure-Object -Average).Average
     $clipAvg = ($clipSaves | ForEach-Object { $_.ms } | Measure-Object -Average).Average
-    Add-Line ('- Save latency: OBS {0:N0} ms vs Clipsmith {1:N0} ms ({2:N1}x).' -f $obsAvg, $clipAvg, ($obsAvg / $clipAvg))
+    Add-Line ('- Save latency: OBS {0:N0} ms vs VidyaClips {1:N0} ms ({2:N1}x).' -f $obsAvg, $clipAvg, ($obsAvg / $clipAvg))
 }
 foreach ($phase in $Phases) {
     $stage = $results[$phase]
     if ($stage -and $stage.error) { Add-Line "- **$phase failed:** $($stage.error)" }
 }
 $obsCpu = ($obsR.sampling.processes | Where-Object { $_.pid -eq $obsR.sampling.processes[-1].pid } | Select-Object -First 1)
-$clipProc = $clipR.sampling.processes | Where-Object { $_.name -match 'clipsmith' } | Select-Object -First 1
+$clipProc = $clipR.sampling.processes | Where-Object { $_.name -match 'vidyaclips' } | Select-Object -First 1
 $obsProcStats = $obsR.sampling.processes | Where-Object { $_.name -match 'obs64' } | Select-Object -First 1
 if ($obsProcStats -and $clipProc) {
-    Add-Line ('- Recorder CPU: OBS {0:N2}% vs Clipsmith {1:N2}% of one core.' -f $obsProcStats.cpu_pct_core, $clipProc.cpu_pct_core)
+    Add-Line ('- Recorder CPU: OBS {0:N2}% vs VidyaClips {1:N2}% of one core.' -f $obsProcStats.cpu_pct_core, $clipProc.cpu_pct_core)
 }
 
 Add-Line ''
 Add-Line '## Notes'
 Add-Line ''
-Add-Line '- Clipsmith clips start at the keyframe at/before the cut, so their duration can overshoot the requested length by up to one GOP (1 s).'
+Add-Line '- VidyaClips clips start at the keyframe at/before the cut, so their duration can overshoot the requested length by up to one GOP (1 s).'
 Add-Line '- OBS was run with its preview window minimized to the tray, matching normal replay-buffer use.'
 Add-Line '- PresentMon targets the game by PID; Xbox Game Bar / overlays can add noise. Menus run at 60 fps, so stay in gameplay.'
 Add-Line '- Raw data: `presentmon\*.csv`, `sampling\*.csv`, `logs\`. Config backups: `backup\`.'

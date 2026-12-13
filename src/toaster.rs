@@ -89,7 +89,7 @@ pub fn show(
     };
     unsafe {
         // A toast already on screen is faded out first.
-        if let Ok(old) = FindWindowW(w!("ClipsmithToast"), PCWSTR::null()) {
+        if let Ok(old) = FindWindowW(w!("VidyaClipsToast"), PCWSTR::null()) {
             if !old.0.is_null() {
                 let _ = PostMessageW(Some(tray), WM_APP_TOAST_FADE, WPARAM(0), LPARAM(0));
             }
@@ -98,8 +98,8 @@ pub fn show(
         let style = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT;
         let hwnd = match CreateWindowExW(
             style,
-            w!("ClipsmithToast"),
-            w!("Clipsmith"),
+            w!("VidyaClipsToast"),
+            w!("VidyaClips"),
             WS_POPUP,
             0,
             0,
@@ -195,7 +195,7 @@ pub fn destroy(hwnd: HWND) {
 
 /// Find the live toast window, if any.
 pub fn find() -> HWND {
-    unsafe { FindWindowW(w!("ClipsmithToast"), PCWSTR::null()).unwrap_or_default() }
+    unsafe { FindWindowW(w!("VidyaClipsToast"), PCWSTR::null()).unwrap_or_default() }
 }
 
 unsafe fn position(hwnd: HWND, location: &str, custom_x: i32, custom_y: i32) {
@@ -323,7 +323,7 @@ fn register_class() -> Result<()> {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(wndproc),
             hInstance: HINSTANCE(GetModuleHandleW(None)?.0),
-            lpszClassName: w!("ClipsmithToast"),
+            lpszClassName: w!("VidyaClipsToast"),
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             ..Default::default()
         };

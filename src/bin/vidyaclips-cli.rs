@@ -1,17 +1,17 @@
-//! `clipsmith-cli` — the headless test harness.
+//! `vidyaclips-cli` — the headless test harness.
 //!
-//! The tray application (`clipsmith.exe`) is a Windows-subsystem binary and
+//! The tray application (`vidyaclips.exe`) is a Windows-subsystem binary and
 //! therefore unsuitable for command-line work: a shell does not wait for it and
 //! never gets an exit code. This separate console binary owns the same pipeline
 //! modules so capture, encoding and muxing can be exercised without the GUI.
 
 use anyhow::{Context, Result, bail};
-use clipsmith::audio::{self, AudioConfig, AudioPipeline};
-use clipsmith::capture::{Backend, Source, monitors, primary_monitor};
-use clipsmith::encode::{Codec, EncoderConfig, RateControl};
-use clipsmith::mf::MfGuard;
-use clipsmith::pipeline::Recorder;
-use clipsmith::source::SyntheticSource;
+use vidyaclips::audio::{self, AudioConfig, AudioPipeline};
+use vidyaclips::capture::{Backend, Source, monitors, primary_monitor};
+use vidyaclips::encode::{Codec, EncoderConfig, RateControl};
+use vidyaclips::mf::MfGuard;
+use vidyaclips::pipeline::Recorder;
+use vidyaclips::source::SyntheticSource;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -42,24 +42,24 @@ fn run(args: &[String]) -> Result<()> {
 
 fn usage() {
     println!(
-        "clipsmith-cli — test harness for the clipsmith replay buffer\n\n\
+        "vidyaclips-cli — test harness for the vidyaclips replay buffer\n\n\
          usage:\n\
-         \x20 clipsmith-cli synth   [--seconds N] [--clip S] [--codec hevc|h264]\n\
+         \x20 vidyaclips-cli synth   [--seconds N] [--clip S] [--codec hevc|h264]\n\
          \x20                       [--fps N] [--bitrate BPS] [--rc vbr|quality|cbr]\n\
          \x20                       [--tone] [--audio-bitrate BPS] [--out PATH]\n\
-         \x20 clipsmith-cli capture [--seconds N] [--clip S] [--codec hevc|h264]\n\
+         \x20 vidyaclips-cli capture [--seconds N] [--clip S] [--codec hevc|h264]\n\
          \x20                       [--fps N] [--bitrate BPS] [--rc vbr|quality|cbr]\n\
          \x20                       [--monitor primary|INDEX] [--capture auto|wgc|dup] [--out PATH]\n\
          \x20                       [--no-audio] [--mic] [--game-gain G] [--mic-gain G]\n\
          \x20                       [--audio-bitrate BPS]\n\
-         \x20 clipsmith-cli monitors\n\
-         \x20 clipsmith-cli audio   [--seconds N] [--mic]\n\n\
+         \x20 vidyaclips-cli monitors\n\
+         \x20 vidyaclips-cli audio   [--seconds N] [--mic]\n\n\
          synth runs the whole pipeline from a generated pattern (no game, no display).\n\
          capture records the chosen monitor for --seconds, then saves a --clip long file.\n\
          --tone adds a generated audio track to synth; capture records system audio by\n\
          default and the microphone when --mic is given.\n\n\
-         The tray application is the separate `clipsmith.exe`.\n\
-         Settings live in %APPDATA%\\clipsmith\\config.toml and are edited from the tray menu."
+         The tray application is the separate `vidyaclips.exe`.\n\
+         Settings live in %APPDATA%\\vidyaclips\\config.toml and are edited from the tray menu."
     );
 }
 
@@ -105,7 +105,7 @@ fn default_out(stem: &str) -> PathBuf {
     PathBuf::from(format!("F:\\clips\\{stem}_{ts}.mp4"))
 }
 
-fn print_report(report: &clipsmith::pipeline::SaveReport) {
+fn print_report(report: &vidyaclips::pipeline::SaveReport) {
     let audio = if report.audio_frames > 0 {
         format!(
             " + {} AAC frames, {:.1} kB audio",
@@ -127,7 +127,7 @@ fn print_report(report: &clipsmith::pipeline::SaveReport) {
 }
 
 fn list_monitors() -> Result<()> {
-    let supported = clipsmith::capture::wgc_supported();
+    let supported = vidyaclips::capture::wgc_supported();
     println!(
         "Windows Graphics Capture: {}",
         if supported {
@@ -226,7 +226,7 @@ fn synth(args: &[String]) -> Result<()> {
     }
     let mut src = SyntheticSource::new(width, height);
     let frame_dur = rec.frame_dur();
-    let audio_frames = clipsmith::audio::ticks_to_frames(frame_dur).max(0) as u32;
+    let audio_frames = vidyaclips::audio::ticks_to_frames(frame_dur).max(0) as u32;
     let total = seconds * fps;
     let started = Instant::now();
 
