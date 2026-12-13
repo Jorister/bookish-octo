@@ -1,7 +1,7 @@
-//! A small Steam-style overlay notification: a dark, rounded, click-through
-//! window near the top-right corner of the screen with an icon, a muted title
-//! and a white detail line. Shown for a few seconds after a clip is saved,
-//! with a quiet click sound.
+//! A compact, Steam-style overlay notification: a dark, rounded, click-through
+//! window near the top-right corner of the screen, with a square app tile, a
+//! muted category line, and a bright detail line. Shown for a few seconds after
+//! a clip is saved, with a quiet click sound.
 //!
 //! Plain Win32 with GDI painting, in the same spirit as `settings_ui.rs`:
 //! no toolkit, no webview, opens instantly.
@@ -14,9 +14,9 @@ use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, REC
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BeginPath, CLEARTYPE_QUALITY, CREATE_POLYGON_RGN_MODE, CreateFontW,
     CreateSolidBrush, DeleteObject, DEFAULT_CHARSET, DEFAULT_PITCH, EndPaint, EndPath, FillPath,
-    FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FW_NORMAL, HBRUSH, HDC, HFONT, HGDIOBJ,
-    InvalidateRect, PAINTSTRUCT, PathToRegion, RoundRect, SelectObject, SetBkMode, SetPolyFillMode,
-    SetTextColor, TextOutW, TRANSPARENT,
+    FillRect, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FrameRect, FW_NORMAL, HBRUSH, HDC,
+    HFONT, HGDIOBJ, InvalidateRect, PAINTSTRUCT, PathToRegion, RoundRect, SelectObject,
+    SetBkMode, SetPolyFillMode, SetTextColor, TextOutW, TRANSPARENT,
 };
 use windows::Win32::System::Diagnostics::Debug::Beep;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -114,8 +114,8 @@ pub fn show(tray: HWND, title: &str, detail: &str, sound: bool) {
             title: title.to_string(),
             detail: detail.to_string(),
             icon,
-            font_title: create_font(11.0, true),
-            font_detail: create_font(13.5, false),
+            font_title: create_font(11.0, false),
+            font_detail: create_font(13.5, true),
             closing: false,
         });
         let ptr = Box::into_raw(toast);
@@ -252,16 +252,12 @@ const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
 }
 
 unsafe fn paint(hdc: HDC, toast: &Toast) {
-    // The window is exactly W x H; use the constants directly.
-    let w = W;
-    let h = H;
-
-    // Rounded dark body.
-    let bg = CreateSolidBrush(rgb(24, 26, 29));
+    // Rounded dark body, close to the compact Steam notification treatment.
+    let bg = CreateSolidBrush(rgb(20, 24, 31));
     let old_brush = SelectObject(hdc, HGDIOBJ::from(bg));
     let _ = SetPolyFillMode(hdc, CREATE_POLYGON_RGN_MODE(2)); // ALTERNATE
     BeginPath(hdc);
-    let _ = RoundRect(hdc, 0, 0, w, h, 12, 12);
+    let _ = RoundRect(hdc, 0, 0, W, H, 12, 12);
     EndPath(hdc);
     let region = PathToRegion(hdc);
     if !region.0.is_null() {
@@ -271,37 +267,72 @@ unsafe fn paint(hdc: HDC, toast: &Toast) {
     let _ = SelectObject(hdc, old_brush);
     let _ = DeleteObject(HBRUSH(bg.0));
 
-    // Icon on the left.
-    let has_icon = !toast.icon.0.is_null();
-    if has_icon {
-        let _ = DrawIconEx(
-            hdc,
-            10,
-            (h / 2 - 24) as i32,
-            toast.icon,
-            48,
-            48,
-            0,
-            None,
-            DI_NORMAL,
-        );
+    // The reference uses a square piece of artwork on the left. Clipsmith
+    // doesn't have per-clip artwork, so use its app icon in a dark tile.
+    let tile = RECT {
+        left: 10,
+        top: 13,
+        right: 54,
+        bottom: 57,
+    };
+    let tile_brush = CreateSolidBrush(rgb(30, 39, 55));
+    let _ = FillRect(hdc, &tile, tile_brush);
+    let _ = DeleteObject(HGDIOBJ(tile_brush.0));
+    if !toast.icon.0.is_null() {
+        let _ = DrawIconEx(hdc, 10, 13, toast.icon, 44, 44, 0, None, DI_NORMAL);
     }
-    let text_x = if has_icon { 66 } else { 12 };
 
-    // Title line, muted grey.
+    // A small capture/window glyph marks the muted category line, mirroring
+    // the screenshot icon that precedes "Screenshot Taken" in the reference.
+    let glyph = RECT {
+        left: 66,
+        top: 19,
+        right: 78,
+        bottom: 28,
+    };
+    let glyph_brush = CreateSolidBrush(rgb(130, 140, 153));
+    let _ = FrameRect(hdc, &glyph, glyph_brush);
+    let glyph_bar = RECT {
+        left: 68,
+        top: 21,
+        right: 76,
+        bottom: 23,
+    };
+    let _ = FillRect(hdc, &glyph_bar, glyph_brush);
+    let glyph_screen = RECT {
+        left: 69,
+        top: 24,
+        right: 75,
+        bottom: 26,
+    };
+    let _ = FillRect(hdc, &glyph_screen, glyph_brush);
+    let _ = DeleteObject(HGDIOBJ(glyph_brush.0));
+
+    // Muted category/title line and the brighter, slightly heavier detail.
     let old_font = SelectObject(hdc, HGDIOBJ(toast.font_title.0));
     let _ = SetBkMode(hdc, TRANSPARENT);
-    let _ = SetTextColor(hdc, rgb(158, 163, 170));
-    let title_wide: Vec<u16> = toast.title.encode_utf16().collect();
-    let _ = TextOutW(hdc, text_x, 10, &title_wide);
+    let _ = SetTextColor(hdc, rgb(148, 157, 168));
+    let title_wide = fit_line(&toast.title, 30);
+    let _ = TextOutW(hdc, 82, 17, &title_wide);
 
-    // Detail line, white, slightly larger.
     let old_font2 = SelectObject(hdc, HGDIOBJ(toast.font_detail.0));
-    let _ = SetTextColor(hdc, rgb(240, 242, 245));
-    let detail_wide: Vec<u16> = toast.detail.encode_utf16().collect();
-    let _ = TextOutW(hdc, text_x, 32, &detail_wide);
+    let _ = SetTextColor(hdc, rgb(239, 241, 245));
+    let detail_wide = fit_line(&toast.detail, 28);
+    let _ = TextOutW(hdc, 66, 37, &detail_wide);
     let _ = SelectObject(hdc, old_font2);
     let _ = SelectObject(hdc, old_font);
+}
+
+/// Keep both lines inside the compact toast without cutting a UTF-16 surrogate
+/// pair when a long filename or warning needs to be shortened.
+fn fit_line(text: &str, max_chars: usize) -> Vec<u16> {
+    let mut chars = text.chars();
+    let mut fitted: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        fitted.pop();
+        fitted.push('…');
+    }
+    fitted.encode_utf16().collect()
 }
 
 fn register_class() -> Result<()> {

@@ -16,6 +16,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
 use windows::Win32::UI::Shell::{
     BIF_EDITBOX, BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, SHBrowseForFolderW,
     SHGetPathFromIDListW,
@@ -295,6 +296,42 @@ unsafe fn edit(p: HWND, text: &str, id: i32, x: i32, y: i32, w: i32, h: i32, fon
     )
 }
 
+/// A read-only edit control that captures the next key combination instead of
+/// requiring users to type a hotkey string.
+unsafe fn hotkey_edit(
+    parent: HWND,
+    text: &str,
+    id: i32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    font: HFONT,
+) -> HWND {
+    let hwnd = child(
+        parent,
+        w!("EDIT"),
+        text,
+        WS_CHILD
+            | WS_VISIBLE
+            | WS_TABSTOP
+            | WS_BORDER
+            | WINDOW_STYLE(ES_AUTOHSCROLL as u32 | ES_READONLY as u32),
+        id,
+        x,
+        y,
+        w,
+        h,
+        font,
+    );
+    if !hwnd.0.is_null() {
+        let old_proc = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, old_proc);
+        SetWindowLongPtrW(hwnd, GWLP_WNDPROC, hotkey_edit_proc as usize as isize);
+    }
+    hwnd
+}
+
 unsafe fn combo(p: HWND, id: i32, x: i32, y: i32, w: i32, font: HFONT) -> HWND {
     child(
         p,
@@ -433,9 +470,9 @@ unsafe fn build(form: &mut Form, hwnd: HWND) {
     label(hwnd, "seconds", 372, 36, 52, 18, f);
 
     label(hwnd, "Full hotkey", 26, 64, 82, 18, f);
-    form.c.hotkey_full = edit(hwnd, &s.hotkey_save, ID_HOTKEY_FULL, 112, 61, 96, 23, f);
+    form.c.hotkey_full = hotkey_edit(hwnd, &s.hotkey_save, ID_HOTKEY_FULL, 112, 61, 96, 23, f);
     label(hwnd, "Short hotkey", 232, 64, 90, 18, f);
-    form.c.hotkey_short = edit(hwnd, &s.hotkey_short, ID_HOTKEY_SHORT, 326, 61, 96, 23, f);
+    form.c.hotkey_short = hotkey_edit(hwnd, &s.hotkey_short, ID_HOTKEY_SHORT, 326, 61, 96, 23, f);
 
     form.c.autostart = check(
         hwnd,
@@ -444,6 +481,15 @@ unsafe fn build(form: &mut Form, hwnd: HWND) {
         26,
         90,
         340,
+        f,
+    );
+    label(
+        hwnd,
+        "Click a hotkey box, then press a key or combination.",
+        26,
+        110,
+        420,
+        16,
         f,
     );
 
@@ -708,8 +754,103 @@ unsafe fn collect(form: &Form) -> Result<Settings, String> {
 }
 
 // ---------------------------------------------------------------------------
-// Window procedure
+// Hotkey capture / window procedure
 // ---------------------------------------------------------------------------
+
+unsafe extern "system" fn hotkey_edit_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN) {
+        let vk = wparam.0 as u32;
+        // Modifier keys are only part of a chord; wait for the non-modifier
+        // key before updating the field.
+        if matches!(vk, 0x10 | 0x11 | 0x12 | 0x5B | 0x5C) {
+            return LRESULT(0);
+        }
+        if vk == 0x0D || vk == 0x1B {
+            // Preserve Enter = Save and Escape = Cancel dialog behavior.
+        } else if let Some(key) = hotkey_key_name(vk) {
+            let mut parts = Vec::with_capacity(4);
+            if key_down(0x11) {
+                parts.push("Ctrl");
+            }
+            if key_down(0x12) {
+                parts.push("Alt");
+            }
+            if key_down(0x10) {
+                parts.push("Shift");
+            }
+            if key_down(0x5B) || key_down(0x5C) {
+                parts.push("Win");
+            }
+            parts.push(&key);
+            let candidate = parts.join("+");
+            if let Some(hotkey) = Hotkey::parse(&candidate) {
+                let text = wide(&hotkey.pretty());
+                let _ = SetWindowTextW(hwnd, PCWSTR(text.as_ptr()));
+            }
+            return LRESULT(0);
+        } else {
+            // Ignore unsupported keys rather than letting the edit control
+            // insert arbitrary text into the binding.
+            return LRESULT(0);
+        }
+    }
+
+    if matches!(msg, WM_CHAR | WM_SYSCHAR) {
+        return LRESULT(0);
+    }
+    if matches!(msg, WM_KEYUP | WM_SYSKEYUP)
+        && matches!(wparam.0 as u32, 0x10 | 0x11 | 0x12 | 0x5B | 0x5C)
+    {
+        return LRESULT(0);
+    }
+
+    let old_proc = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    if old_proc == 0 {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    CallWindowProcW(
+        Some(std::mem::transmute(old_proc)),
+        hwnd,
+        msg,
+        wparam,
+        lparam,
+    )
+}
+
+fn key_down(vk: i32) -> bool {
+    unsafe { GetKeyState(vk) as u16 & 0x8000 != 0 }
+}
+
+fn hotkey_key_name(vk: u32) -> Option<String> {
+    if (0x41..=0x5A).contains(&vk) || (0x30..=0x39).contains(&vk) {
+        return char::from_u32(vk).map(|key| key.to_string());
+    }
+    if (0x70..=0x87).contains(&vk) {
+        return Some(format!("F{}", vk - 0x6F));
+    }
+    let name = match vk {
+        0x09 => "Tab",
+        0x13 => "Pause",
+        0x20 => "Space",
+        0x2C => "PrintScreen",
+        0x2D => "Insert",
+        0x2E => "Delete",
+        0x21 => "PageUp",
+        0x22 => "PageDown",
+        0x23 => "End",
+        0x24 => "Home",
+        0xBD => "-",
+        0xBB => "=",
+        0xC0 => "`",
+        _ => return None,
+    };
+    Some(name.to_string())
+}
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == WM_NCCREATE {
