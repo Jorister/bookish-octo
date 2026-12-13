@@ -625,6 +625,22 @@ unsafe fn tune_codec_api(transform: &IMFTransform, cfg: &EncoderConfig) -> Resul
     Ok(())
 }
 
+unsafe fn set_bt709_limited_metadata(media_type: &IMFMediaType) {
+    let _ = media_type.SetUINT32(
+        &MF_MT_VIDEO_NOMINAL_RANGE,
+        MFNominalRange_16_235.0 as u32,
+    );
+    let _ = media_type.SetUINT32(
+        &MF_MT_YUV_MATRIX,
+        MFVideoTransferMatrix_BT709.0 as u32,
+    );
+    let _ = media_type.SetUINT32(
+        &MF_MT_VIDEO_PRIMARIES,
+        MFVideoPrimaries_BT709.0 as u32,
+    );
+    let _ = media_type.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
+}
+
 unsafe fn pick_output_type(transform: &IMFTransform, cfg: &EncoderConfig) -> Result<IMFMediaType> {
     let wanted = match cfg.codec {
         Codec::H264 => MFVideoFormat_H264,
@@ -644,18 +660,10 @@ unsafe fn pick_output_type(transform: &IMFTransform, cfg: &EncoderConfig) -> Res
                 mt.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1))?;
                 mt.SetUINT32(&MF_MT_AVG_BITRATE, cfg.bitrate)?;
                 mt.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
-                // Tag the stream as BT.709 so players map limited-range YUV to
-                // sRGB the same way the desktop compositor does. Without this,
-                // players guess (usually full-range BT.601) and clips come out
-                // washed out next to the screen.
-                let _ = mt.SetUINT32(
-                    &MF_MT_VIDEO_NOMINAL_RANGE,
-                    MFNominalRange_16_235.0 as u32,
-                );
-                let _ = mt.SetUINT32(
-                    &MF_MT_TRANSFER_FUNCTION,
-                    MFVideoTransferMatrix_BT709.0 as u32,
-                );
+                // The GPU produces studio-range BT.709 NV12. Keep all color
+                // metadata aligned; the transfer-function tag is distinct from
+                // the YUV matrix tag (confusing them changes displayed gamma).
+                set_bt709_limited_metadata(&mt);
                 let profile = match cfg.codec {
                     Codec::H264 => eAVEncH264VProfile_High.0 as u32,
                     Codec::Hevc => eAVEncH265VProfile_Main_420_8.0 as u32,
@@ -695,6 +703,7 @@ unsafe fn pick_input_type(transform: &IMFTransform, cfg: &EncoderConfig) -> Resu
                     mt.SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(cfg.width, cfg.height))?;
                     mt.SetUINT64(&MF_MT_FRAME_RATE, pack_u64(cfg.fps, 1))?;
                     mt.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+                    set_bt709_limited_metadata(&mt);
                     return Ok(mt);
                 }
                 idx += 1;

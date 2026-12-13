@@ -11,13 +11,14 @@ costs a few percent of the GPU and about 170 MB of RAM for a 30 second buffer.
 
 ## Quick start
 
-1. `cargo build --release`
-2. Run `target\release\clipsmith.exe`. A tray icon appears and the buffer starts.
+1. Download the standalone `Clipsmith.exe` from the latest GitHub Release, or
+   build it with `cargo build --release --bin clipsmith`.
+2. Run `Clipsmith.exe`. A tray icon appears and the buffer starts.
 3. Play in **windowed** or **borderless/windowed fullscreen** mode.
 4. Press `Ctrl+Alt+F10` to save the last 30 seconds, `Ctrl+Alt+F9` for the last
-   15. A balloon tells you the file name and size.
+   15. A toast shows the saved clip's name and size.
 
-Clips land in `F:\clips` by default. Right-click the tray icon for:
+Clips land in `F:\clips` by default. Left- or right-click the tray icon for:
 
 | Item | What it does |
 | --- | --- |
@@ -28,7 +29,7 @@ Clips land in `F:\clips` by default. Right-click the tray icon for:
 | Open clips folder | Opens the output folder in Explorer |
 | Exit | Stops the buffer and closes |
 
-Double-clicking the tray icon saves the full clip.
+The hotkeys save clips directly; either tray-icon click opens the menu.
 
 ## Settings
 
