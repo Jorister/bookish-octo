@@ -14,7 +14,7 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BeginPath, CLEARTYPE_QUALITY, CREATE_POLYGON_RGN_MODE, CreateFontW,
-    CreateSolidBrush, DeleteObject, DEFAULT_CHARSET, DEFAULT_PITCH, EndPaint, EndPath, FillPath,
+    CreateRoundRectRgn, CreateSolidBrush, DeleteObject, DEFAULT_CHARSET, DEFAULT_PITCH, EndPaint, EndPath, FillPath,
     FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FW_NORMAL, GetDC, GetTextExtentPoint32W, HDC,
     HFONT, HGDIOBJ, InvalidateRect, PAINTSTRUCT, PathToRegion, ReleaseDC, RoundRect, SelectObject,
     SetBkMode, SetPolyFillMode, SetTextColor, TextOutW, TRANSPARENT,
