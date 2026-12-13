@@ -926,7 +926,7 @@ unsafe fn token_tooltip(form: &mut Form, parent: HWND, anchor: HWND) {
     // The tool points at this buffer for as long as the window lives.
     form.help = TOKEN_HELP.encode_utf16().chain(std::iter::once(0)).collect();
     let tip = match CreateWindowExW(
-        WINDOW_EX_STYLE(0),
+        WS_EX_TOPMOST,
         w!("tooltips_class32"),
         PCWSTR::null(),
         WS_POPUP | WINDOW_STYLE(TTS_ALWAYSTIP | TTS_BALLOON),
