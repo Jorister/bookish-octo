@@ -15,7 +15,7 @@ use windows::Win32::Graphics::Gdi::{
     BeginPaint, CLEARTYPE_QUALITY, COLOR_BTNFACE, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET,
     DEFAULT_PITCH, DeleteObject, EndPaint, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FW_NORMAL,
     FrameRect, GetDC, GetTextExtentPoint32W, HBRUSH, HDC, HFONT, HGDIOBJ, PAINTSTRUCT, ReleaseDC,
-    SelectObject, SetBkMode, SetTextColor, TextOutW, TRANSPARENT,
+    SelectObject, SetBkMode, SetTextColor, TextOutW, UpdateWindow, TRANSPARENT,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
