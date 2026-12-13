@@ -14,8 +14,8 @@ use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, REC
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BeginPath, CLEARTYPE_QUALITY, CREATE_POLYGON_RGN_MODE, CreateFontW,
     CreateSolidBrush, DeleteObject, DEFAULT_CHARSET, DEFAULT_PITCH, EndPaint, EndPath, FillPath,
-    FillRect, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FrameRect, FW_NORMAL, HBRUSH, HDC,
-    HFONT, HGDIOBJ, InvalidateRect, PAINTSTRUCT, PathToRegion, RoundRect, SelectObject,
+    FillRect, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FrameRect, FW_NORMAL, HDC, HFONT,
+    HGDIOBJ, InvalidateRect, PAINTSTRUCT, PathToRegion, RoundRect, SelectObject,
     SetBkMode, SetPolyFillMode, SetTextColor, TextOutW, TRANSPARENT,
 };
 use windows::Win32::System::Diagnostics::Debug::Beep;
@@ -127,12 +127,15 @@ pub fn show(tray: HWND, title: &str, detail: &str, sound: bool) {
 
         // Close timer: posts back to the tray window, which owns everything.
         let (tx, rx) = mpsc::channel::<()>();
-        let tray_thread = tray;
+        // HWND wraps a raw pointer and isn't Send; pass its opaque numeric
+        // value to the timer thread and reconstruct it only for the Win32 call.
+        let tray_token = tray.0 as usize;
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(LIFETIME_MS));
             let _ = tx.send(());
             if rx.recv().is_ok() {
-                let _ = PostMessageW(Some(tray_thread), WM_APP_TOAST_CLOSED, WPARAM(1), LPARAM(0));
+                let tray_hwnd = HWND(tray_token as *mut _);
+                let _ = PostMessageW(Some(tray_hwnd), WM_APP_TOAST_CLOSED, WPARAM(1), LPARAM(0));
             }
         });
         if sound {
@@ -155,20 +158,23 @@ pub fn begin_close(hwnd: HWND, tray: HWND) {
         }
         (*ptr).closing = true;
         let (tx, rx) = mpsc::channel::<()>();
+        let toast_token = hwnd.0 as usize;
         std::thread::spawn(move || {
             for i in 1..=FADE_STEPS {
                 std::thread::sleep(std::time::Duration::from_millis(FADE_MS / FADE_STEPS as u64));
                 let alpha = FULL_ALPHA.saturating_mul((FADE_STEPS - i) as u8) / FADE_STEPS as u8;
+                let toast_hwnd = HWND(toast_token as *mut _);
                 unsafe {
-                    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+                    let _ = SetLayeredWindowAttributes(toast_hwnd, COLORREF(0), alpha, LWA_ALPHA);
                 }
             }
             let _ = tx.send(());
         });
-        let tray_thread = tray;
+        let tray_token = tray.0 as usize;
         std::thread::spawn(move || {
             if rx.recv().is_ok() {
-                let _ = PostMessageW(Some(tray_thread), WM_APP_TOAST_CLOSED, WPARAM(1), LPARAM(0));
+                let tray_hwnd = HWND(tray_token as *mut _);
+                let _ = PostMessageW(Some(tray_hwnd), WM_APP_TOAST_CLOSED, WPARAM(1), LPARAM(0));
             }
         });
     }
@@ -265,7 +271,7 @@ unsafe fn paint(hdc: HDC, toast: &Toast) {
         let _ = DeleteObject(HGDIOBJ(region.0));
     }
     let _ = SelectObject(hdc, old_brush);
-    let _ = DeleteObject(HBRUSH(bg.0));
+    let _ = DeleteObject(bg.into());
 
     // The reference uses a square piece of artwork on the left. Clipsmith
     // doesn't have per-clip artwork, so use its app icon in a dark tile.
