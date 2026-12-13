@@ -17,7 +17,7 @@ use windows::Win32::Graphics::Gdi::{
     CreateRoundRectRgn, CreateSolidBrush, DeleteObject, DEFAULT_CHARSET, DEFAULT_PITCH, EndPaint, EndPath, FillPath,
     FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FW_NORMAL, GetDC, GetTextExtentPoint32W, HDC,
     HFONT, HGDIOBJ, InvalidateRect, PAINTSTRUCT, PathToRegion, ReleaseDC, RoundRect, SelectObject,
-    SetBkMode, SetPolyFillMode, SetTextColor, SetWindowRgn, TextOutW, TRANSPARENT,
+    SetBkMode, SetPolyFillMode, SetTextColor, SetWindowRgn, TextOutW, TRANSPARENT, UpdateWindow,
 };
 use windows::Win32::System::Diagnostics::Debug::Beep;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
