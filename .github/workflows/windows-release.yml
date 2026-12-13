@@ -31,8 +31,8 @@ jobs:
             Write-Host "::error title=rustc errors::$msg"
             exit 1
           }
-          $warn = Select-String -Path build.log -Pattern '^warning' | Select-Object -First 4 |
-            ForEach-Object { $_.Line }
+          $warn = Select-String -Path build.log -Pattern '^warning' -Context 0,3 | Select-Object -First 6 |
+            ForEach-Object { ($_.Line + ' ' + ($_.Context.PostContext -join ' ')) }
           if ($warn) { Write-Host "::warning title=rustc warnings::$($warn -join ' %0A ')" }
 
       - name: Stage the standalone executable
