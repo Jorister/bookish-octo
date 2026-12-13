@@ -17,7 +17,8 @@ costs a few percent of the GPU and about 170 MB of RAM for a 30 second buffer.
 3. Play in **windowed** or **borderless/windowed fullscreen** mode.
 4. Press the recording hotkey (`Ctrl+Alt+F10` by default) to save the last 30
    seconds, or the short hotkey (`Ctrl+Alt+F9`) for the last 15. Both are
-   configurable in Settings. A toast shows the saved clip's name and size.
+   configurable in Settings. A toast shows the saved clip's name and size (it
+   can be turned off, and its sound too, in Settings).
 
 Clips land in `F:\clips` by default. Left- or right-click the tray icon for:
 
@@ -58,11 +59,38 @@ hotkeys, or notification position applies immediately.
 | `game_gain`, `mic_gain` | `1.0` | Linear gain, 0–8 |
 | `audio_kbps` | `192` | AAC-LC bitrate, 64–320 |
 | `out_dir` | `F:\clips` | Created on the first save |
+| `filename` | `%vidyaclips%_%fulldate%_%time%` | Name template for new clips (see below) |
 | `hotkey_save` | `Ctrl+Alt+F10` | Bare keys like `F8` work too; keys reserved by Windows need a modifier |
 | `hotkey_short` | `Ctrl+Alt+F9` | Must differ from the main hotkey |
 | `toast_position` | `"top_right"` | `top_left`, `top_right`, `bottom_left`, `bottom_right`, or `custom` |
 | `toast_x`, `toast_y` | `24`, `24` | Custom toast position in pixels from the screen's upper-left |
+| `toast_enabled` | `true` | Show the notification toast |
+| `toast_sound` | `true` | Play the click when a clip is saved |
 | `autostart` | `true` | Start the buffer when the app launches |
+
+### Filenames
+
+`filename` is a plain-text template, not a pattern language: each token below is
+replaced with its value when the clip is written, and everything else is kept as
+typed. The default, `%vidyaclips%_%fulldate%_%time%`, produces
+`vidyaclips_2026-12-13_20-01-44.mp4`. The Settings window has a *Default* button
+that restores it, and *Test toast* shows a sample with the template you typed.
+
+| Token | Becomes |
+| --- | --- |
+| `%vidyaclips%` | `vidyaclips` |
+| `%fulldate%` | `2026-12-13` |
+| `%time%` | `20-01-44` |
+| `%year%`, `%month%`, `%day%` | `2026`, `12`, `13` |
+| `%hour%`, `%minute%`, `%second%` | `20`, `01`, `44` |
+| `%windowname%` | Title of the window in front when you saved, e.g. `Sons of the Forest` |
+| `%process%` | Program behind it, e.g. `SonsOfTheForest` |
+
+Characters Windows does not allow in file names are replaced with `-`, repeated
+spaces are collapsed, and a very long name is cut at 120 characters. Names that
+would repeat (a template without a time token) get `_1`, `_2`, ... appended
+instead of overwriting. Unknown tokens are left as they are, so a typo is easy
+to spot.
 
 The log lives in `%APPDATA%\vidyaclips\vidyaclips.log`. It is capped at 200 kB:
 once it fills up, the oldest lines are dropped so the most recent entries — the
