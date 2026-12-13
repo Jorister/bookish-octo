@@ -1,4 +1,4 @@
-# Clipsmith
+# VidyaClips
 
 Instant-replay recorder for Windows. It continuously encodes the screen into a
 ring buffer in RAM and writes the last N seconds to an MP4 the moment you press
@@ -11,9 +11,9 @@ costs a few percent of the GPU and about 170 MB of RAM for a 30 second buffer.
 
 ## Quick start
 
-1. Download the standalone `Clipsmith.exe` from the latest GitHub Release, or
-   build it with `cargo build --release --bin clipsmith`.
-2. Run `Clipsmith.exe`. A tray icon appears and the buffer starts.
+1. Download the standalone `VidyaClips.exe` from the latest GitHub Release, or
+   build it with `cargo build --release --bin vidyaclips`.
+2. Run `VidyaClips.exe`. A tray icon appears and the buffer starts.
 3. Play in **windowed** or **borderless/windowed fullscreen** mode.
 4. Press `Ctrl+Alt+F10` to save the last 30 seconds, `Ctrl+Alt+F9` for the last
    15. A toast shows the saved clip's name and size.
@@ -33,9 +33,11 @@ The hotkeys save clips directly; either tray-icon click opens the menu.
 
 ## Settings
 
-Settings are stored in `%APPDATA%\clipsmith\config.toml` and are edited from the
-tray menu. Every value is clamped on load, so a hand-edited typo cannot produce
-a zero-length buffer or a broken encoder configuration. Changing anything that
+Settings are stored in `%APPDATA%\vidyaclips\config.toml` and are edited from the
+tray menu. On upgrade, existing settings and logs are copied from the old
+`%APPDATA%\clipsmith` folder. Every value is clamped on load, so a hand-edited
+typo cannot produce a zero-length buffer or a broken encoder configuration.
+Changing anything that
 affects capture or encoding restarts the worker; changing only the output folder,
 hotkeys, or notification position applies immediately.
 
@@ -62,22 +64,22 @@ hotkeys, or notification position applies immediately.
 | `toast_x`, `toast_y` | `24`, `24` | Custom toast position in pixels from the screen's upper-left |
 | `autostart` | `true` | Start the buffer when the app launches |
 
-The log lives in `%APPDATA%\clipsmith\clipsmith.log` (rotated at 2 MB).
+The log lives in `%APPDATA%\vidyaclips\vidyaclips.log` (rotated at 2 MB).
 
-To start Clipsmith at login, put a shortcut to `clipsmith.exe` in
+To start VidyaClips at login, put a shortcut to `vidyaclips.exe` in
 `shell:startup`.
 
 ## Command-line harness
 
 The tray app is a Windows-subsystem binary, so it cannot be used from a shell.
-`clipsmith-cli.exe` is a separate console binary that drives the same pipeline
+`vidyaclips-cli.exe` is a separate console binary that drives the same pipeline
 without the GUI. It is a test harness, not a second product.
 
 ```text
-clipsmith-cli monitors
-clipsmith-cli audio [--seconds N] [--mic]
-clipsmith-cli synth [--seconds N] [--clip S] [--codec hevc|h264] [--tone] [--out PATH]
-clipsmith-cli capture [--seconds N] [--clip S] [--monitor primary|INDEX] [--capture auto|dup|wgc] [--out PATH]
+vidyaclips-cli monitors
+vidyaclips-cli audio [--seconds N] [--mic]
+vidyaclips-cli synth [--seconds N] [--clip S] [--codec hevc|h264] [--tone] [--out PATH]
+vidyaclips-cli capture [--seconds N] [--clip S] [--monitor primary|INDEX] [--capture auto|dup|wgc] [--out PATH]
 ```
 
 `synth` generates a moving pattern and runs capture→convert→encode→mux end to
@@ -118,7 +120,7 @@ WASAPI loopback + mic → PCM ring ─────────────┤  (
   display is driven by a different GPU than the encoder). On Windows 10 WGC
   always draws its yellow border because the API that hides it only exists from
   build 20348; that border is the reason Desktop Duplication is preferred.
-- When nothing on screen changes, neither API delivers new pixels. Clipsmith
+- When nothing on screen changes, neither API delivers new pixels. VidyaClips
   duplicates the newest frame about ten times a second so a clip taken after a
   pause still covers the requested wall-clock span.
 - Sample durations come from timestamp deltas, so variable frame delivery and

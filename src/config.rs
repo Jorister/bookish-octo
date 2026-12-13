@@ -1,6 +1,6 @@
 //! Persistent user settings.
 //!
-//! Stored as TOML under `%APPDATA%\clipsmith\config.toml`. The settings window
+//! Stored as TOML under `%APPDATA%\vidyaclips\config.toml`. The settings window
 //! edits this file; the CLI reads it for defaults. Everything is clamped on
 //! load so a hand-edited typo can never produce a zero-length buffer or a
 //! 12 Mbps 4K stream on this GPU.
@@ -62,7 +62,7 @@ pub struct Settings {
     /// Custom toast coordinates in screen pixels from the upper-left corner.
     pub toast_x: i32,
     pub toast_y: i32,
-    /// Start the buffer when Clipsmith launches. Turning this off is useful
+    /// Start the buffer when VidyaClips launches. Turning this off is useful
     /// when the tool should sit in the tray until asked.
     pub autostart: bool,
 }
@@ -207,7 +207,7 @@ impl Settings {
             || self.audio_kbps != other.audio_kbps
     }
 
-    /// Unique path for the next clip, e.g. `F:\clips\clipsmith_2026-12-13_21-04-17.mp4`.
+    /// Unique path for the next clip, e.g. `F:\clips\vidyaclips_2026-12-13_21-04-17.mp4`.
     pub fn clip_path(&self, counter: u64) -> PathBuf {
         let base = self.out_dir.trim();
         let stamp = local_stamp();
@@ -216,7 +216,7 @@ impl Settings {
         } else {
             String::new()
         };
-        Path::new(base).join(format!("clipsmith_{stamp}{suffix}.mp4"))
+        Path::new(base).join(format!("vidyaclips_{stamp}{suffix}.mp4"))
     }
 
     pub fn load() -> (Self, Option<String>) {
@@ -227,7 +227,32 @@ impl Settings {
             );
         };
         if !path.exists() {
-            return (Self::default(), None);
+            if let Some(old_path) = legacy_config_path().filter(|old| old.is_file()) {
+                if let Some(dir) = path.parent() {
+                    if let Err(e) = std::fs::create_dir_all(dir) {
+                        return (
+                            Self::default(),
+                            Some(format!("could not migrate settings from Clipsmith: {e}")),
+                        );
+                    }
+                }
+                if let Err(e) = std::fs::copy(&old_path, &path) {
+                    return (
+                        Self::default(),
+                        Some(format!("could not migrate settings from Clipsmith: {e}")),
+                    );
+                }
+                if let (Some(old_dir), Some(new_dir)) = (old_path.parent(), path.parent()) {
+                    let old_log = old_dir.join("clipsmith.log");
+                    let new_log = new_dir.join("vidyaclips.log");
+                    if old_log.is_file() && !new_log.exists() {
+                        let _ = std::fs::copy(old_log, new_log);
+                    }
+                }
+            }
+            if !path.exists() {
+                return (Self::default(), None);
+            }
         }
         match std::fs::read_to_string(&path) {
             Ok(text) => match toml::from_str::<Settings>(&text) {
@@ -254,15 +279,29 @@ impl Settings {
 
 pub fn data_dir() -> Option<PathBuf> {
     if let Some(appdata) = std::env::var_os("APPDATA") {
-        return Some(PathBuf::from(appdata).join("clipsmith"));
+        return Some(PathBuf::from(appdata).join("vidyaclips"));
     }
     std::env::current_exe()
         .ok()
-        .and_then(|p| p.parent().map(|d| d.join("clipsmith-data")))
+        .and_then(|p| p.parent().map(|d| d.join("vidyaclips-data")))
 }
 
 pub fn config_path() -> Option<PathBuf> {
     data_dir().map(|d| d.join("config.toml"))
+}
+
+/// Location used by the previous Clipsmith name, retained for a one-time
+/// settings/log migration on upgrade.
+fn legacy_config_path() -> Option<PathBuf> {
+    let dir = if let Some(appdata) = std::env::var_os("APPDATA") {
+        PathBuf::from(appdata).join("clipsmith")
+    } else {
+        std::env::current_exe()
+            .ok()?
+            .parent()?
+            .join("clipsmith-data")
+    };
+    Some(dir.join("config.toml"))
 }
 
 /// Append one line to the rolling log. Deliberately best-effort: logging must
@@ -270,7 +309,7 @@ pub fn config_path() -> Option<PathBuf> {
 pub fn log_line(msg: &str) {
     let Some(dir) = data_dir() else { return };
     let _ = std::fs::create_dir_all(&dir);
-    let path = dir.join("clipsmith.log");
+    let path = dir.join("vidyaclips.log");
     let too_big = std::fs::metadata(&path)
         .map(|m| m.len() > 2_000_000)
         .unwrap_or(false);

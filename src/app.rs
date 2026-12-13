@@ -77,8 +77,8 @@ pub fn run(settings: Settings) -> Result<()> {
         unsafe {
             MessageBoxW(
                 None,
-                w!("Clipsmith is already running. Look for its icon in the notification area."),
-                w!("Clipsmith"),
+                w!("VidyaClips is already running. Look for its icon in the notification area."),
+                w!("VidyaClips"),
                 MB_OK | MB_ICONINFORMATION,
             );
         }
@@ -91,8 +91,8 @@ pub fn run(settings: Settings) -> Result<()> {
     let hwnd = unsafe {
         CreateWindowExW(
             WS_EX_TOOLWINDOW,
-            w!("ClipsmithTray"),
-            w!("Clipsmith"),
+            w!("VidyaClipsTray"),
+            w!("VidyaClips"),
             WS_POPUP,
             0,
             0,
@@ -180,7 +180,7 @@ pub fn run_gui() {
             MessageBoxW(
                 None,
                 PCWSTR(text.as_ptr()),
-                w!("Clipsmith could not start"),
+                w!("VidyaClips could not start"),
                 MB_OK | MB_ICONERROR,
             );
         }
@@ -190,7 +190,7 @@ pub fn run_gui() {
 impl App {
     fn startup(&mut self) {
         log_line(&format!(
-            "clipsmith started ({} {} fps, {} Mbps, {} s buffer)",
+            "vidyaclips started ({} {} fps, {} Mbps, {} s buffer)",
             self.settings.codec,
             self.settings.fps,
             self.settings.bitrate_mbps,
@@ -201,13 +201,13 @@ impl App {
             // Without a tray icon there is no UI at all, so this is one of the
             // few places a modal message box is the right answer.
             let text = wide(&format!(
-                "Could not add the notification-area icon:\n\n{e:#}\n\nHotkeys still work, but there is no menu. Check that Explorer is running, then restart Clipsmith."
+                "Could not add the notification-area icon:\n\n{e:#}\n\nHotkeys still work, but there is no menu. Check that Explorer is running, then restart VidyaClips."
             ));
             unsafe {
                 MessageBoxW(
                     None,
                     PCWSTR(text.as_ptr()),
-                    w!("Clipsmith"),
+                    w!("VidyaClips"),
                     MB_OK | MB_ICONWARNING,
                 );
             }
@@ -220,7 +220,7 @@ impl App {
         } else {
             log_line("buffer not started (autostart is off)");
             self.balloon(
-                "Clipsmith is paused",
+                "VidyaClips is paused",
                 "Use the tray menu to start the replay buffer.",
                 false,
             );
@@ -256,7 +256,7 @@ impl App {
                 self.hotkey_short = 0;
             }
         }
-        log_line("clipsmith stopped");
+        log_line("vidyaclips stopped");
     }
 
     // -- worker lifecycle ---------------------------------------------------
@@ -452,12 +452,12 @@ impl App {
                     "Keeping {} s. Press {hotkey} to save.",
                     num_secs(self.settings.clip_secs)
                 );
-                self.balloon("Clipsmith is recording", &text, false);
+                self.balloon("VidyaClips is recording", &text, false);
                 self.refresh_tip();
             }
             UiEvent::Warning(text) => {
                 log_line(&format!("warning: {text}"));
-                self.balloon("Clipsmith", &text, true);
+                self.balloon("VidyaClips", &text, true);
             }
             UiEvent::Error(text) => {
                 log_line(&format!("recording stopped: {text}"));
@@ -613,7 +613,7 @@ impl App {
     }
 
     fn tooltip(&self) -> String {
-        let mut text = String::from("Clipsmith");
+        let mut text = String::from("VidyaClips");
         if self.worker.is_some() {
             text.push_str(" · recording");
             if let Some(status) = &self.status {
@@ -809,6 +809,8 @@ struct SingleInstance {
 impl SingleInstance {
     fn acquire() -> Result<Self> {
         unsafe {
+            // Keep the old mutex name so a legacy Clipsmith process cannot
+            // record alongside the renamed VidyaClips application.
             let handle = CreateMutexW(None, true, w!("Global\\clipsmith-replay-buffer"))
                 .context("create single-instance mutex")?;
             let already_running = GetLastError() == ERROR_ALREADY_EXISTS;
@@ -836,11 +838,11 @@ fn register_tray_class(instance: HINSTANCE) -> Result<()> {
             hIcon: LoadIconW(Some(instance), PCWSTR(1 as *const u16)).unwrap_or_default(),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             hbrBackground: HBRUSH::default(),
-            lpszClassName: w!("ClipsmithTray"),
+            lpszClassName: w!("VidyaClipsTray"),
             ..Default::default()
         };
         if RegisterClassW(&wc) == 0 {
-            bail!("RegisterClassW(ClipsmithTray) failed");
+            bail!("RegisterClassW(VidyaClipsTray) failed");
         }
     }
     Ok(())

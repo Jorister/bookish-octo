@@ -1,15 +1,15 @@
 [package]
-name = "clipsmith"
-version = "0.1.0"
+name = "vidyaclips"
+version = "0.2.0"
 edition = "2024"
 
 [[bin]]
-name = "clipsmith"
+name = "vidyaclips"
 path = "src/main.rs"
 
 [[bin]]
-name = "clipsmith-cli"
-path = "src/bin/clipsmith-cli.rs"
+name = "vidyaclips-cli"
+path = "src/bin/vidyaclips-cli.rs"
 
 [dependencies]
 anyhow = "1.0.105"

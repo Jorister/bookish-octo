@@ -123,7 +123,7 @@ impl Worker {
     ) -> Result<Self> {
         let (tx, rx) = mpsc::channel();
         let join = std::thread::Builder::new()
-            .name("clipsmith-recorder".into())
+            .name("vidyaclips-recorder".into())
             .spawn(move || {
                 if let Err(e) = record_loop(cfg, clip_secs, monitor, capture, audio, &notify, rx) {
                     notify.post(UiEvent::Error(format!("{e:#}")));
@@ -294,7 +294,7 @@ fn do_save(rec: &Recorder, secs: f32, path: PathBuf, notify: &Arc<Notifier>) {
     let notify_thread = notify.clone();
     let path_thread = path.clone();
     let spawned = std::thread::Builder::new()
-        .name("clipsmith-save".into())
+        .name("vidyaclips-save".into())
         .spawn(move || match snapshot.save(&path_thread) {
             Ok(report) => notify_thread.post(UiEvent::SaveDone(report)),
             Err(e) => notify_thread.post(UiEvent::SaveFailed {

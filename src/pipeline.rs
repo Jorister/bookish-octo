@@ -373,7 +373,7 @@ impl ClipSnapshot {
         let audio_ref = aac_info.as_ref().map(|info| (info, aac_samples.as_slice()));
 
         // Write beside the final name and rename only once the file is whole.
-        // Clipsmith may be closed while a save is in flight, and a half-written
+        // VidyaClips may be closed while a save is in flight, and a half-written
         // MP4 would otherwise look like a valid clip in the folder.
         let tmp = sidecar_part_path(path);
         if let Err(e) = mux::write_mp4(&tmp, &self.video, &self.samples, audio_ref) {

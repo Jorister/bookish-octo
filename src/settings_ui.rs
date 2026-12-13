@@ -141,8 +141,8 @@ pub unsafe fn open(app: *mut App, settings: Settings) -> Result<()> {
     let instance = HINSTANCE(GetModuleHandleW(None)?.0);
     let hwnd = match CreateWindowExW(
         WS_EX_CONTROLPARENT,
-        w!("ClipsmithSettings"),
-        w!("Clipsmith settings"),
+        w!("VidyaClipsSettings"),
+        w!("VidyaClips settings"),
         style,
         x.max(0),
         y.max(0),
@@ -182,11 +182,11 @@ fn register_class() -> Result<()> {
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             // COLOR_BTNFACE + 1 asks Windows for the dialog-face brush.
             hbrBackground: HBRUSH((COLOR_BTNFACE.0 as isize + 1) as *mut c_void),
-            lpszClassName: w!("ClipsmithSettings"),
+            lpszClassName: w!("VidyaClipsSettings"),
             ..Default::default()
         };
         if RegisterClassW(&wc) == 0 {
-            bail!("RegisterClassW(ClipsmithSettings) failed");
+            bail!("RegisterClassW(VidyaClipsSettings) failed");
         }
     }
     READY.store(true, Ordering::Relaxed);
@@ -482,7 +482,7 @@ unsafe fn build(form: &mut Form, hwnd: HWND) {
 
     form.c.autostart = check(
         hwnd,
-        "Start the buffer automatically when Clipsmith launches",
+        "Start the buffer automatically when VidyaClips launches",
         ID_AUTOSTART,
         26,
         90,

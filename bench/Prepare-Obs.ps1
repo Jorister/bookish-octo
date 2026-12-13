@@ -1,11 +1,11 @@
 # Prepare-Obs.ps1
 #
 # Creates (or refreshes) a dedicated OBS profile and scene collection that
-# match Clipsmith's benchmark settings, without touching the user's existing
+# match VidyaClips's benchmark settings, without touching the user's existing
 # profiles or collections.
 #
-#   profile      clipsmith_bench   HEVC / CBR 30 Mbps / 1 s GOP / 1080p120
-#   collection   Clipsmith Bench   one display capture + desktop audio
+#   profile      vidyaclips_bench   HEVC / CBR 30 Mbps / 1 s GOP / 1080p120
+#   collection   VidyaClips Bench   one display capture + desktop audio
 #
 # The collection is cloned from the user's current scene collection so the
 # on-disk schema always matches the installed OBS version. Only a Display
@@ -14,9 +14,9 @@
 [CmdletBinding()]
 param(
     [string]$ObsRoot = (Join-Path $env:APPDATA 'obs-studio'),
-    [string]$ProfileName = 'clipsmith_bench',
-    [string]$CollectionName = 'Clipsmith Bench',
-    [string]$ObsOutDir = 'F:\temp\opencode\clipsmith-bench\obs',
+    [string]$ProfileName = 'vidyaclips_bench',
+    [string]$CollectionName = 'VidyaClips Bench',
+    [string]$ObsOutDir = 'F:\temp\opencode\vidyaclips-bench\obs',
     [int]$BitrateKbps = 30000,
     [int]$KeyintSec = 1,
     [int]$BufferSeconds = 30
