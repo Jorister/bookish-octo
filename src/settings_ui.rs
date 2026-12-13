@@ -1358,23 +1358,34 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 }
 
 unsafe fn browse(form: &Form) {
+    if let Some(folder) = pick_folder(form.hwnd, "Choose where clips are saved") {
+        set_text(form.c.out, &folder);
+    }
+}
+
+/// Ask for a folder with the shell's picker. `None` means the user cancelled.
+/// Also used for the first-run question, before this window exists.
+pub unsafe fn pick_folder(owner: HWND, title: &str) -> Option<String> {
     let mut display = [0u16; 260];
+    let title = wide(title);
     let info = BROWSEINFOW {
-        hwndOwner: form.hwnd,
+        hwndOwner: owner,
         pszDisplayName: PWSTR(display.as_mut_ptr()),
-        lpszTitle: w!("Choose where clips are saved"),
+        lpszTitle: PCWSTR(title.as_ptr()),
         ulFlags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_EDITBOX,
         ..Default::default()
     };
     let pidl = SHBrowseForFolderW(&info);
     if pidl.is_null() {
-        return;
+        return None;
     }
     let mut path = [0u16; 260];
-    if SHGetPathFromIDListW(pidl, &mut path).as_bool() {
+    let picked = if SHGetPathFromIDListW(pidl, &mut path).as_bool() {
         let end = path.iter().position(|&c| c == 0).unwrap_or(path.len());
-        let text = String::from_utf16_lossy(&path[..end]);
-        set_text(form.c.out, &text);
-    }
+        Some(String::from_utf16_lossy(&path[..end]))
+    } else {
+        None
+    };
     CoTaskMemFree(Some(pidl as *const c_void));
+    picked
 }

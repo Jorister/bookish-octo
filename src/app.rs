@@ -26,7 +26,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
 use crate::capture::{MonitorInfo, monitors, primary_monitor};
-use crate::config::{Hotkey, Settings, log_line};
+use crate::config::{Hotkey, Settings, default_out_dir, log_line};
 use crate::settings_ui::{self, WM_APP_SETTINGS_CLOSED};
 use crate::toaster::{self, WM_APP_TOAST_CLOSED, WM_APP_TOAST_FADE};
 use crate::worker::{Notifier, Status, UiEvent, WM_APP_EVENT, Worker};
@@ -196,6 +196,7 @@ impl App {
             self.settings.bitrate_mbps,
             self.settings.clip_secs
         ));
+        self.ask_for_folder_once();
         if let Err(e) = self.tray_add() {
             log_line(&format!("tray icon failed: {e:#}"));
             // Without a tray icon there is no UI at all, so this is one of the
@@ -226,6 +227,25 @@ impl App {
             );
         }
         self.refresh_tip();
+    }
+
+    /// On the very first run there is no settings file yet, so nobody has told
+    /// us where clips belong. Ask, instead of assuming a folder that may not
+    /// exist on this machine. The answer is written straight away, which also
+    /// means the question is asked exactly once.
+    fn ask_for_folder_once(&mut self) {
+        if Settings::stored() {
+            return;
+        }
+        let picked = unsafe {
+            settings_ui::pick_folder(self.hwnd, "Where should VidyaClips save your clips?")
+        };
+        let dir = picked.unwrap_or_else(default_out_dir);
+        log_line(&format!("first run: clips will be saved to {dir}"));
+        self.settings.out_dir = dir;
+        if let Err(e) = self.settings.save() {
+            log_line(&format!("could not write settings: {e:#}"));
+        }
     }
 
     fn shutdown(&mut self) {

@@ -13,14 +13,16 @@ costs a few percent of the GPU and about 170 MB of RAM for a 30 second buffer.
 
 1. Download the standalone `VidyaClips.exe` from the latest GitHub Release, or
    build it with `cargo build --release --bin vidyaclips`.
-2. Run `VidyaClips.exe`. A tray icon appears and the buffer starts.
+2. Run `VidyaClips.exe`. It asks once where clips should go, then a tray icon
+   appears and the buffer starts.
 3. Play in **windowed** or **borderless/windowed fullscreen** mode.
 4. Press the recording hotkey (`Ctrl+Alt+F10` by default) to save the last 30
    seconds, or the short hotkey (`Ctrl+Alt+F9`) for the last 15. Both are
    configurable in Settings. A toast shows the saved clip's name and size (it
    can be turned off, and its sound too, in Settings).
 
-Clips land in `F:\clips` by default. Left- or right-click the tray icon for:
+The first time it runs, VidyaClips asks where clips should go and remembers the
+answer. Left- or right-click the tray icon for:
 
 | Item | What it does |
 | --- | --- |
@@ -58,7 +60,7 @@ hotkeys, or notification position applies immediately.
 | `audio_mic` | `false` | Default microphone |
 | `game_gain`, `mic_gain` | `1.0` | Linear gain, 0–8 |
 | `audio_kbps` | `192` | AAC-LC bitrate, 64–320 |
-| `out_dir` | `F:\clips` | Created on the first save |
+| `out_dir` | Your Videos folder | Asked on first launch; created on the first save |
 | `filename` | `%windowname%_%fulldate%_%time%` | Name template for new clips (see below) |
 | `hotkey_save` | `Ctrl+Alt+F10` | Bare keys like `F8` work too; keys reserved by Windows need a modifier |
 | `hotkey_short` | `Ctrl+Alt+F9` | Must differ from the main hotkey |
