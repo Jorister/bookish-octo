@@ -23,8 +23,9 @@ use crate::audio::AudioConfig;
 use crate::encode::{Codec, EncoderConfig, RateControl};
 
 pub const DEFAULT_OUT_DIR: &str = "F:\\clips";
-/// Reproduces the historical `vidyaclips_2026-12-13_20-01-44.mp4` name.
-pub const DEFAULT_FILENAME: &str = "%vidyaclips%_%fulldate%_%time%";
+/// Window name, date and time: `Sons of the Forest_2026-12-13_20-01-44`.
+/// With nothing in front the name falls back to `2026-12-13_20-01-44`.
+pub const DEFAULT_FILENAME: &str = "%windowname%_%fulldate%_%time%";
 /// Longest clip name stem we will build. Leaves room for the counter, the
 /// extension and the folder inside Windows' 260 character path limit.
 const MAX_STEM_CHARS: usize = 120;
@@ -196,6 +197,16 @@ impl Settings {
         if self.filename.trim().is_empty() {
             self.filename = DEFAULT_FILENAME.into();
         }
+        // `%vidyaclips%` only ever expanded to the word itself, so it is gone.
+        // Configs written before that keep naming clips exactly as they did.
+        if self.filename.contains("%vidyaclips%") {
+            self.filename = self.filename.replace("%vidyaclips%", "vidyaclips");
+        }
+        // A name that was never edited should follow the current default rather
+        // than staying on the old one forever.
+        if self.filename.trim() == "vidyaclips_%fulldate%_%time%" {
+            self.filename = DEFAULT_FILENAME.into();
+        }
         if Hotkey::parse(&self.hotkey_save).is_none() {
             self.hotkey_save = DEFAULT_SAVE_HOTKEY.into();
         }
@@ -236,7 +247,7 @@ impl Settings {
     /// Unique path for the next clip, e.g. `F:\clips\vidyaclips_2026-12-13_21-04-17.mp4`.
     ///
     /// `counter` only appears for the second and later clip with the same name,
-    /// which keeps colliding templates (`%vidyaclips%.mp4`) usable.
+    /// which keeps colliding templates (a fixed name like `clip`) usable.
     pub fn clip_path(&self, counter: u64) -> PathBuf {
         let base = self.out_dir.trim();
         let time = ClipTime::now();
@@ -457,7 +468,6 @@ pub fn clip_stem(
 ) -> String {
     let mut stem = template.to_string();
     let tokens = [
-        ("%vidyaclips%", "vidyaclips".to_string()),
         ("%fulldate%", time.date()),
         ("%time%", time.clock()),
         ("%year%", format!("{:04}", time.year)),
@@ -482,7 +492,14 @@ pub fn clip_stem(
 /// The file name the current template would produce right now, extension
 /// included. Used by the settings window to show a realistic toast preview.
 pub fn preview_filename(template: &str) -> String {
-    let stem = clip_stem(template, &ClipTime::now(), None, None);
+    // Placeholders rather than this window's own title, which would be in front
+    // of the settings dialog and read as a mistake.
+    let stem = clip_stem(
+        template,
+        &ClipTime::now(),
+        Some("Window name"),
+        Some("program"),
+    );
     format!("{stem}.mp4")
 }
 
@@ -868,20 +885,51 @@ mod tests {
     }
 
     #[test]
-    fn default_template_reproduces_the_old_name() {
+    fn default_template_is_window_name_date_and_time() {
+        let stem = clip_stem(
+            DEFAULT_FILENAME,
+            &sample_time(),
+            Some("Sons of the Forest"),
+            None,
+        );
+        assert_eq!(stem, "Sons of the Forest_2026-12-13_20-01-44");
+        // Nothing in front: the separators tidy themselves away.
         let stem = clip_stem(DEFAULT_FILENAME, &sample_time(), None, None);
-        assert_eq!(stem, "vidyaclips_2026-12-13_20-01-44");
+        assert_eq!(stem, "2026-12-13_20-01-44");
     }
 
     #[test]
     fn every_token_expands() {
         let stem = clip_stem(
-            "%vidyaclips%_%year%%month%%day%_%hour%%minute%%second%_%fulldate%_%time%",
+            "clip_%year%%month%%day%_%hour%%minute%%second%_%fulldate%_%time%",
             &sample_time(),
             None,
             None,
         );
-        assert_eq!(stem, "vidyaclips_20261213_200144_2026-12-13_20-01-44");
+        assert_eq!(stem, "clip_20261213_200144_2026-12-13_20-01-44");
+    }
+
+    #[test]
+    fn old_defaults_follow_the_new_default() {
+        // Both shipped defaults were never customised, so they upgrade.
+        for old in [
+            "%vidyaclips%_%fulldate%_%time%",
+            "vidyaclips_%fulldate%_%time%",
+        ] {
+            let mut s = Settings {
+                filename: old.into(),
+                ..Default::default()
+            };
+            s.clamp();
+            assert_eq!(s.filename, DEFAULT_FILENAME);
+        }
+        // A name the user actually typed is left exactly as it is.
+        let mut s = Settings {
+            filename: "clip_%time%".into(),
+            ..Default::default()
+        };
+        s.clamp();
+        assert_eq!(s.filename, "clip_%time%");
     }
 
     #[test]
