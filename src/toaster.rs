@@ -45,6 +45,9 @@ const LINE_HEIGHT: i32 = 21;
 /// The detail never grows past two lines; older filenames stay readable and the
 /// toast never covers the screen.
 const MAX_DETAIL_LINES: usize = 2;
+/// `WDA_EXCLUDEFROMCAPTURE` from winuser.h (Windows 10 2004 and later): the
+/// window is left out of screen captures instead of being drawn into them.
+const WDA_EXCLUDEFROMCAPTURE: WINDOW_DISPLAY_AFFINITY = WINDOW_DISPLAY_AFFINITY(0x0000_0011);
 const LIFETIME_MS: u64 = 4000;
 /// Fade-out duration before the window is destroyed.
 const FADE_MS: u64 = 350;
@@ -148,6 +151,16 @@ pub fn show(
                 return;
             }
         };
+        // The recorder reads the desktop back through Desktop Duplication, so
+        // anything on screen is part of the buffer: a toast shown right after a
+        // save would otherwise be baked into the next clip taken a few seconds
+        // later. Display affinity hides this window from every capture path.
+        if SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_err() {
+            crate::config::log_line(
+                "toast: this Windows version cannot hide the toast from screen capture",
+            );
+        }
+
         let toast = Box::new(Toast {
             title: title.to_string(),
             lines,
