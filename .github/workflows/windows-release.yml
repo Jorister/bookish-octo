@@ -20,7 +20,17 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Build GUI application
-        run: cargo build --release --bin vidyaclips
+        shell: pwsh
+        run: |
+          cargo build --release --bin vidyaclips --color never 2>&1 | Tee-Object -FilePath build.log
+          if ($LASTEXITCODE -ne 0) {
+            $lines = Select-String -Path build.log -Pattern '^error' -Context 0,8 |
+              Select-Object -First 4 |
+              ForEach-Object { ($_.Line + ' ' + ($_.Context.PostContext -join ' ')) }
+            $msg = ($lines -join ' %0A=== %0A ') -replace "`r?`n", ' '
+            Write-Host "::error title=rustc errors::$msg"
+            exit 1
+          }
 
       - name: Stage the standalone executable
         shell: pwsh
