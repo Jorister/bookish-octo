@@ -500,7 +500,7 @@ unsafe fn build(form: &mut Form, hwnd: HWND) {
         "Start the buffer automatically when VidyaClips launches",
         ID_AUTOSTART,
         26,
-        88,
+        85,
         340,
         f,
     );
@@ -508,9 +508,9 @@ unsafe fn build(form: &mut Form, hwnd: HWND) {
         hwnd,
         "Click a hotkey box, then press a key or combination.",
         26,
-        104,
+        105,
         420,
-        16,
+        14,
         f,
     );
 
