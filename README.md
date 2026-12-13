@@ -18,7 +18,7 @@ costs a few percent of the GPU and about 170 MB of RAM for a 30 second buffer.
 3. Play in **windowed** or **borderless/windowed fullscreen** mode.
 4. Press the recording hotkey (`Ctrl+Alt+F10` by default) to save the last 30
    seconds, or the short hotkey (`Ctrl+Alt+F9`) for the last 15. Both are
-   configurable in Settings. A toast shows the saved clip's name and size (it
+   configurable in Settings. A toast shows the saved clip's name and length (it
    can be turned off, and its sound too, in Settings).
 
 The first time it runs, VidyaClips asks where clips should go and remembers the
@@ -72,11 +72,20 @@ hotkeys, or notification position applies immediately.
 
 ### Notifications
 
-The toast is excluded from screen capture (Windows 10 2004 and later), so saving
-a clip a second after another one no longer burns the first toast into the new
-clip — the notification is on your screen but not in the file. The click is
-played through the default audio device, so it does end up in the buffer's
-audio track; turn off `toast_sound` (or the toast itself) if that matters.
+The toast is excluded from screen capture, so saving a clip a second after
+another one no longer burns the first toast into the new clip — the notification
+is on your screen but not in the file. Windows only grants that to a window that
+is not layered, so the toast is a plain opaque window shaped by a window region
+instead of a translucent, fading one: it appears and disappears rather than
+fading in and out. Where Windows cannot hide a window from captures without
+leaving a mark (before 10 version 2004), VidyaClips skips the toast and still
+plays the click, because a clean clip matters more than the notification.
+`vidyaclips.log` says which of the two happened, once per run, next to the
+version it started as.
+
+The click is played through the default audio device, so it does end up in the
+buffer's audio track; turn off `toast_sound` (or the toast itself) if that
+matters.
 
 ### Filenames
 
