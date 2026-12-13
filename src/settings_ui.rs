@@ -8,11 +8,14 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, bail};
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{
-    CLEARTYPE_QUALITY, COLOR_BTNFACE, CreateFontW, DEFAULT_CHARSET, DEFAULT_PITCH, DeleteObject,
-    FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FW_NORMAL, HBRUSH, HDC, HFONT, HGDIOBJ, SetBkMode,
-    SetTextColor, TRANSPARENT,
+    BeginPaint, CLEARTYPE_QUALITY, COLOR_BTNFACE, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET,
+    DEFAULT_PITCH, DeleteObject, EndPaint, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FW_NORMAL,
+    FrameRect, GetDC, GetTextExtentPoint32W, HBRUSH, HDC, HFONT, HGDIOBJ, PAINTSTRUCT, ReleaseDC,
+    SelectObject, SetBkMode, SetTextColor, TextOutW, TRANSPARENT,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
