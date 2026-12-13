@@ -1112,7 +1112,6 @@ unsafe fn test_toast(form: &Form) {
     let template = text_of(form.c.filename);
     let detail = preview_filename(&template);
     crate::toaster::show(
-        form.tray,
         "Clip saved",
         &detail,
         check_state(form.c.toast_sound),
