@@ -1,0 +1,138 @@
+# Clipsmith
+
+Instant-replay recorder for Windows. It continuously encodes the screen into a
+ring buffer in RAM and writes the last N seconds to an MP4 the moment you press
+a hotkey. No editor, no overlay, no injection: capture is passive Desktop
+Duplication (or Windows Graphics Capture as a fallback), encoding is the GPU's
+own H.264/HEVC encoder.
+
+Built for a 1080p / 120 fps gaming box (AMD RX 6600): 1080p120 HEVC at 30 Mbps
+costs a few percent of the GPU and about 170 MB of RAM for a 30 second buffer.
+
+## Quick start
+
+1. `cargo build --release`
+2. Run `target\release\clipsmith.exe`. A tray icon appears and the buffer starts.
+3. Play in **windowed** or **borderless/windowed fullscreen** mode.
+4. Press `Ctrl+Alt+F10` to save the last 30 seconds, `Ctrl+Alt+F9` for the last
+   15. A balloon tells you the file name and size.
+
+Clips land in `F:\clips` by default. Right-click the tray icon for:
+
+| Item | What it does |
+| --- | --- |
+| Save last 30 s | Same as the main hotkey |
+| Save last 15 s | Same as the short hotkey |
+| Start/Stop buffer | Frees the GPU encoder without closing the app |
+| Settings... | Native settings window |
+| Open clips folder | Opens the output folder in Explorer |
+| Exit | Stops the buffer and closes |
+
+Double-clicking the tray icon saves the full clip.
+
+## Settings
+
+Settings are stored in `%APPDATA%\clipsmith\config.toml` and are edited from the
+tray menu. Every value is clamped on load, so a hand-edited typo cannot produce
+a zero-length buffer or a broken encoder configuration. Changing anything that
+affects capture or encoding restarts the worker; changing only the output folder
+or the hotkeys applies immediately.
+
+| Key | Default | Notes |
+| --- | --- | --- |
+| `clip_secs` | `30` | Length saved by the main hotkey (3–180 s) |
+| `short_clip_secs` | `15` | Length saved by the short hotkey |
+| `codec` | `"hevc"` | `hevc` or `h264` |
+| `fps` | `120` | Nominal frame rate; capture follows the display's updates |
+| `bitrate_mbps` | `30` | Peak bitrate (5–120 Mbps) |
+| `rate_control` | `"vbr"` | `vbr`, `quality` or `cbr` |
+| `quality` | `70` | 0–100, used by the quality-based modes |
+| `width`, `height` | `1920`, `1080` | Encode size; source is scaled if needed |
+| `monitor` | `"primary"` | `primary` or a zero-based display index |
+| `capture` | `"auto"` | `auto`, `desktop_dup` or `wgc` (see below) |
+| `audio_game` | `true` | WASAPI loopback (system audio) |
+| `audio_mic` | `false` | Default microphone |
+| `game_gain`, `mic_gain` | `1.0` | Linear gain, 0–8 |
+| `audio_kbps` | `192` | AAC-LC bitrate, 64–320 |
+| `out_dir` | `F:\clips` | Created on the first save |
+| `hotkey_save` | `Ctrl+Alt+F10` | Bare keys like `F8` work too; keys reserved by Windows need a modifier |
+| `hotkey_short` | `Ctrl+Alt+F9` | Must differ from the main hotkey |
+| `autostart` | `true` | Start the buffer when the app launches |
+
+The log lives in `%APPDATA%\clipsmith\clipsmith.log` (rotated at 2 MB).
+
+To start Clipsmith at login, put a shortcut to `clipsmith.exe` in
+`shell:startup`.
+
+## Command-line harness
+
+The tray app is a Windows-subsystem binary, so it cannot be used from a shell.
+`clipsmith-cli.exe` is a separate console binary that drives the same pipeline
+without the GUI. It is a test harness, not a second product.
+
+```text
+clipsmith-cli monitors
+clipsmith-cli audio [--seconds N] [--mic]
+clipsmith-cli synth [--seconds N] [--clip S] [--codec hevc|h264] [--tone] [--out PATH]
+clipsmith-cli capture [--seconds N] [--clip S] [--monitor primary|INDEX] [--capture auto|dup|wgc] [--out PATH]
+```
+
+`synth` generates a moving pattern and runs capture→convert→encode→mux end to
+end, so it proves the pipeline without a display or a game. `capture` records a
+real monitor. `audio` only measures levels and writes nothing.
+
+## How it works
+
+```text
+DXGI Desktop Duplication or Windows Graphics Capture (GPU texture)
+        │  AcquireNextFrame / free-threaded frame pool
+        ▼
+D3D11 BGRA → NV12 pixel shader (BT.709 limited range)
+        ▼
+Media Foundation hardware MFT (AMDh265Encoder / AMDh264Encoder, async)
+        ▼
+keyframe-anchored packet ring in RAM ──► snapshot on hotkey
+                                              │
+WASAPI loopback + mic → PCM ring ─────────────┤  (saver thread)
+                                              ▼
+                                    AAC-LC encode + MP4 mux
+                                              ▼
+                                    write .mp4.part, rename to .mp4
+```
+
+- Packets are kept in an encoded ring bounded by both time and bytes. The ring
+  always retains at least one full GOP, so a clip always starts on a keyframe.
+- A save on the hotkey path is a memcpy of the encoded packets and PCM window.
+  Audio encode and muxing happen on a short-lived saver thread, so pressing the
+  hotkey never stalls capture.
+- The MP4 is hand-muxed (`ftyp` → `mdat` → `moov`), with one chunk per track and
+  patchable `stco` offsets. Audio uses `mp4a`/`esds` with an AAC-LC
+  AudioSpecificConfig.
+- Two capture backends share one interface. **Desktop Duplication** is the
+  default: it reads the composed desktop directly, with no capture border, and
+  re-creates itself when a display change or lock screen invalidates it.
+  **Windows Graphics Capture** is the fallback (and the only option if the
+  display is driven by a different GPU than the encoder). On Windows 10 WGC
+  always draws its yellow border because the API that hides it only exists from
+  build 20348; that border is the reason Desktop Duplication is preferred.
+- When nothing on screen changes, neither API delivers new pixels. Clipsmith
+  duplicates the newest frame about ten times a second so a clip taken after a
+  pause still covers the requested wall-clock span.
+- Sample durations come from timestamp deltas, so variable frame delivery and
+  duplicated frames stay in sync with real time.
+
+## Limitations and design choices
+
+- **Windowed/borderless only.** Exclusive fullscreen bypasses the desktop
+  compositor and would require hooking the game; that is out of scope and would
+  be anti-cheat hostile. Fortnite's windowed fullscreen (`PreferredFullscreenMode=1`)
+  is the supported setup.
+- **Passive capture only.** No DLL injection, no API hooks, no overlay. Both
+  capture paths are documented OS APIs and never touch the game process.
+- No AV1: the RX 6600 has no AV1 encoder. H.264 and HEVC are hardware encoded.
+- The cursor is not captured; clips are clean gameplay frames.
+- One monitor at a time, chosen in Settings.
+- Clip length is a lower bound: a clip starts on the keyframe at or before the
+  cut, so it can run up to one GOP (about a second) longer than requested.
+- Audio and video are independent clocks (QPC / SystemRelativeTime). The PCM
+  window is trimmed to the video window at save time.

@@ -1,0 +1,425 @@
+//! Capture -> convert -> encode -> ring, plus save.
+//!
+//! One `Recorder` owns the GPU converter, the hardware encoder and the packet
+//! ring. Both the synthetic source (headless tests) and the WGC capture path
+//! feed it, so the interesting logic exists in exactly one place.
+
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use anyhow::{Context, Result, anyhow, bail};
+use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+
+use crate::audio::{self, AudioConfig, AudioPipeline};
+use crate::encode::{CodecParams, EncodedPacket, Encoder, EncoderConfig};
+use crate::gpu::Gpu;
+use crate::mux::{self, Sample, VideoTrackInfo};
+use crate::ring::{Packet, Ring};
+
+/// Keep this much more than the clip length so a save is never starved.
+pub const HISTORY_MARGIN_SECS: f32 = 6.0;
+
+pub struct Recorder {
+    pub gpu: Gpu,
+    enc: Encoder,
+    ring: Ring,
+    cfg: EncoderConfig,
+    keep_secs: f32,
+    frame_dur: i64,
+    free_slots: Vec<usize>,
+    bgra_cursor: usize,
+    /// Timestamp of the most recent frame actually handed to the encoder.
+    last_pts: i64,
+    audio: Option<AudioPipeline>,
+    pub frames: u64,
+    pub duplicated: u64,
+    pub skipped: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct SaveReport {
+    pub path: std::path::PathBuf,
+    pub samples: usize,
+    pub bytes: u64,
+    pub span_secs: f64,
+    pub elapsed_ms: f64,
+    pub audio_frames: usize,
+    pub audio_bytes: u64,
+}
+
+impl Recorder {
+    pub fn new(cfg: EncoderConfig, keep_secs: f32) -> Result<Self> {
+        // The budget is derived from the *peak* bitrate so a bursty scene cannot
+        // push the ring over the intended memory ceiling.
+        let keep = keep_secs + HISTORY_MARGIN_SECS;
+        let max_bytes =
+            ((cfg.peak_bitrate() as f64 / 8.0) * keep as f64 * 1.25) as usize + (16 << 20);
+
+        let gpu = Gpu::new(cfg.width, cfg.height, cfg.width, cfg.height)
+            .context("create D3D11 device")?;
+        let enc = Encoder::new(cfg, &gpu.device_manager).context("create hardware encoder")?;
+        let free_slots = (0..gpu.nv12_count()).collect();
+
+        Ok(Self {
+            gpu,
+            enc,
+            ring: Ring::new(keep, max_bytes),
+            cfg,
+            keep_secs,
+            frame_dur: 10_000_000 / cfg.fps.max(1) as i64,
+            free_slots,
+            bgra_cursor: 0,
+            last_pts: 0,
+            audio: None,
+            frames: 0,
+            duplicated: 0,
+            skipped: 0,
+        })
+    }
+
+    pub fn config(&self) -> EncoderConfig {
+        self.cfg
+    }
+
+    /// Start capturing system audio and/or the microphone alongside video.
+    pub fn attach_audio(&mut self, cfg: AudioConfig) {
+        self.audio = Some(AudioPipeline::start(cfg, self.keep_secs));
+    }
+
+    /// Feed a generated tone instead of devices (headless verification).
+    pub fn attach_synthetic_audio(&mut self, bitrate: u32) {
+        self.audio = Some(AudioPipeline::synthetic(self.keep_secs, bitrate));
+    }
+
+    pub fn push_test_tone(&mut self, pts: i64, frames: u32) {
+        if let Some(a) = self.audio.as_mut() {
+            a.push_tone(pts, frames);
+        }
+    }
+
+    pub fn audio_describe(&self) -> Option<String> {
+        self.audio.as_ref().map(|a| a.describe())
+    }
+
+    pub fn audio_warnings(&self) -> Vec<String> {
+        self.audio
+            .as_ref()
+            .map(|a| a.warnings.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn frame_dur(&self) -> i64 {
+        self.frame_dur
+    }
+
+    /// True when the encoder will take another frame without dropping one. The
+    /// synthetic path uses this to pace itself; live capture must not block, so
+    /// it offers regardless.
+    pub fn is_ready(&self) -> bool {
+        self.enc.is_ready()
+    }
+
+    pub fn ring_span_secs(&self) -> f32 {
+        self.ring.span_secs()
+    }
+
+    pub fn ring_bytes(&self) -> usize {
+        self.ring.bytes()
+    }
+
+    pub fn max_bytes(&self) -> usize {
+        self.ring.max_bytes_capacity()
+    }
+
+    /// Ensure the capture-side pool matches the incoming frame size.
+    pub fn set_source_size(&mut self, width: u32, height: u32) -> Result<()> {
+        self.gpu.configure_source(width, height)
+    }
+
+    /// Feed a captured texture. It is copied onto our device's converter input
+    /// and immediately converted to NV12.
+    pub fn push_captured(&mut self, texture: &ID3D11Texture2D, pts: i64) -> Result<()> {
+        let idx = self.bgra_cursor;
+        self.bgra_cursor = (self.bgra_cursor + 1) % self.gpu.bgra_count();
+        self.gpu.copy_bgra(idx, texture);
+        self.encode(idx, pts)
+    }
+
+    /// Feed a CPU BGRA frame (synthetic path).
+    pub fn push_bgra(&mut self, data: &[u8], row_pitch: u32, pts: i64) -> Result<()> {
+        let idx = self.bgra_cursor;
+        self.bgra_cursor = (self.bgra_cursor + 1) % self.gpu.bgra_count();
+        self.gpu.upload_bgra(idx, data, row_pitch);
+        self.encode(idx, pts)
+    }
+
+    /// Re-encode the newest frame under a new timestamp. WGC only delivers frames
+    /// when the screen changes, so a paused game would otherwise leave holes in
+    /// the timeline and make clips play back too fast.
+    pub fn duplicate_last(&mut self, pts: i64) -> Result<()> {
+        let idx = (self.bgra_cursor + self.gpu.bgra_count() - 1) % self.gpu.bgra_count();
+        self.duplicated += 1;
+        self.encode(idx, pts)
+    }
+
+    fn encode(&mut self, bgra_idx: usize, pts: i64) -> Result<()> {
+        self.collect()?;
+        self.free_slots.extend(self.enc.take_free_slots());
+
+        let Some(slot) = self.free_slots.pop() else {
+            // Every converter output is still owned by the encoder: drop rather
+            // than stall the capture thread.
+            self.skipped += 1;
+            return Ok(());
+        };
+
+        self.gpu.convert(bgra_idx, slot);
+        self.enc
+            .offer(self.gpu.nv12_texture(slot), slot, pts, self.frame_dur)
+            .context("hand frame to encoder")?;
+        self.enc.poll()?;
+        self.last_pts = pts;
+        self.frames += 1;
+        self.collect()
+    }
+
+    fn collect(&mut self) -> Result<()> {
+        for p in self.enc.take_packets() {
+            self.push_packet(p);
+        }
+        Ok(())
+    }
+
+    fn push_packet(&mut self, p: EncodedPacket) {
+        self.ring.push(Packet {
+            pts: p.pts,
+            dur: p.dur,
+            keyframe: p.keyframe,
+            data: p.data,
+        });
+    }
+
+    /// Pump the encoder without adding a frame; needed while waiting on capture
+    /// so output keeps flowing.
+    pub fn pump(&mut self) -> Result<()> {
+        self.enc.poll()?;
+        self.free_slots.extend(self.enc.take_free_slots());
+        self.collect()
+    }
+
+    /// Flush the encoder and drain everything it still holds.
+    pub fn finish(&mut self) -> Result<()> {
+        for _ in 0..400 {
+            self.enc.poll()?;
+            self.free_slots.extend(self.enc.take_free_slots());
+            self.collect()?;
+            if self.enc.frames_out == self.enc.frames_in {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        self.enc.finish()?;
+        self.collect()
+    }
+
+    pub fn save(&self, secs: f32, path: &Path) -> Result<SaveReport> {
+        self.snapshot(secs)?.save(path)
+    }
+
+    /// Take a consistent copy of the last `secs` of video plus the matching PCM
+    /// window. This is cheap enough to run on the capture thread (a clone of the
+    /// encoded packets and ~6 MB of audio) and lets the actual encode/write
+    /// happen on a saver thread while recording continues.
+    pub fn snapshot(&self, secs: f32) -> Result<ClipSnapshot> {
+        let mut clip = self.ring.extract(secs);
+        if clip.is_empty() {
+            bail!("nothing buffered yet (capture still warming up?)");
+        }
+        if !clip[0].keyframe {
+            bail!("internal error: clip does not start on a keyframe");
+        }
+
+        // The newest packet has no successor yet, so its duration is still 0.
+        // Filling it from the timestamp delta (or a nominal frame) keeps the
+        // muxer's timeline strictly increasing and gives the last frame a
+        // sensible display time. Same treatment for any zero-duration gap.
+        fill_durations(&mut clip, self.frame_dur.max(1));
+
+        let params = self
+            .enc
+            .params
+            .clone()
+            .ok_or_else(|| anyhow!("encoder has not produced parameter sets yet"))?;
+        let codec = match params {
+            CodecParams::Avc { sps, pps } => mux::CodecConfig::Avc { sps, pps },
+            CodecParams::Hevc { vps, sps, pps } => mux::CodecConfig::Hevc { vps, sps, pps },
+        };
+
+        let samples: Vec<Sample> = clip
+            .iter()
+            .map(|p| Sample {
+                pts: p.pts,
+                dur: p.dur,
+                keyframe: p.keyframe,
+                data: p.data.clone(),
+            })
+            .collect();
+
+        let start = samples[0].pts;
+        let end = samples.last().unwrap().pts + samples.last().unwrap().dur;
+        let (audio_pcm, audio_bitrate) = match self.audio.as_ref().filter(|a| a.active()) {
+            Some(a) => {
+                let pcm = a.mix(start, end);
+                if pcm.iter().any(|&s| s != 0) {
+                    (Some(pcm), a.bitrate())
+                } else {
+                    (None, a.bitrate())
+                }
+            }
+            None => (None, 192_000),
+        };
+
+        Ok(ClipSnapshot {
+            video: VideoTrackInfo {
+                width: self.cfg.width,
+                height: self.cfg.height,
+                codec,
+            },
+            samples,
+            audio_pcm,
+            audio_bitrate,
+            start,
+            end,
+        })
+    }
+}
+
+/// Give every packet a positive duration. Ring packets get their duration from
+/// the next packet's timestamp, so the newest one arrives with 0; the MP4 sample
+/// table must not contain a zero-length sample or the timeline repeats a DTS.
+fn fill_durations(packets: &mut [Packet], fallback: i64) {
+    let mut prev = fallback.max(1);
+    for i in 0..packets.len() {
+        if packets[i].dur <= 0 {
+            let next = packets.get(i + 1).map(|p| p.pts);
+            packets[i].dur = match next {
+                Some(next) if next > packets[i].pts => next - packets[i].pts,
+                _ => prev,
+            };
+        }
+        prev = packets[i].dur;
+    }
+}
+
+fn sidecar_part_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".part");
+    PathBuf::from(name)
+}
+
+/// Everything needed to write one clip, independent of the live recorder.
+pub struct ClipSnapshot {
+    pub video: VideoTrackInfo,
+    pub samples: Vec<Sample>,
+    pub audio_pcm: Option<Vec<i16>>,
+    pub audio_bitrate: u32,
+    pub start: i64,
+    pub end: i64,
+}
+
+impl ClipSnapshot {
+    pub fn span_secs(&self) -> f64 {
+        (self.end - self.start) as f64 / 1e7
+    }
+
+    pub fn video_bytes(&self) -> u64 {
+        self.samples.iter().map(|s| s.data.len() as u64).sum()
+    }
+
+    /// Encode audio (if any) and write the MP4. Safe to call on a worker thread;
+    /// it initializes Media Foundation for that thread itself.
+    pub fn save(&self, path: &Path) -> Result<SaveReport> {
+        let started = Instant::now();
+        let aac = self.audio_pcm.as_ref().and_then(|pcm| {
+            let _mf = crate::mf::MfGuard::init().ok()?;
+            match audio::encode_aac(pcm, self.audio_bitrate, self.start) {
+                Ok(track) => Some(track),
+                Err(e) => {
+                    eprintln!("warning: audio encode failed, saving video only: {e:#}");
+                    None
+                }
+            }
+        });
+
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).ok();
+        }
+
+        let aac_info = aac.as_ref().map(|t| mux::AacTrackInfo {
+            asc: t.asc.clone(),
+            sample_rate: t.sample_rate,
+            channels: t.channels,
+            bitrate: self.audio_bitrate,
+        });
+        let aac_samples: Vec<mux::AacSample> = aac
+            .iter()
+            .flat_map(|t| t.frames.iter())
+            .map(|f| mux::AacSample {
+                pts: f.pts,
+                dur: f.dur,
+                data: f.data.clone(),
+            })
+            .collect();
+        let audio_ref = aac_info.as_ref().map(|info| (info, aac_samples.as_slice()));
+
+        // Write beside the final name and rename only once the file is whole.
+        // Clipsmith may be closed while a save is in flight, and a half-written
+        // MP4 would otherwise look like a valid clip in the folder.
+        let tmp = sidecar_part_path(path);
+        if let Err(e) = mux::write_mp4(&tmp, &self.video, &self.samples, audio_ref) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e).with_context(|| format!("rename clip into place: {}", path.display()));
+        }
+
+        Ok(SaveReport {
+            path: path.to_path_buf(),
+            samples: self.samples.len(),
+            bytes: self.video_bytes(),
+            span_secs: self.span_secs(),
+            elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+            audio_frames: aac_samples.len(),
+            audio_bytes: aac_samples.iter().map(|s| s.data.len() as u64).sum(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn packet(pts: i64, dur: i64) -> Packet {
+        Packet {
+            pts,
+            dur,
+            keyframe: false,
+            data: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn zero_durations_are_filled_monotonically() {
+        let mut packets = vec![packet(0, 100), packet(100, 0), packet(130, 0)];
+        fill_durations(&mut packets, 50);
+        assert_eq!(packets[0].dur, 100);
+        assert_eq!(packets[1].dur, 30, "gap to the next timestamp");
+        assert_eq!(packets[2].dur, 30, "newest packet reuses the previous one");
+
+        let mut single = vec![packet(0, 0)];
+        fill_durations(&mut single, 83333);
+        assert_eq!(single[0].dur, 83333);
+    }
+}

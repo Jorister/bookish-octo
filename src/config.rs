@@ -1,0 +1,501 @@
+//! Persistent user settings.
+//!
+//! Stored as TOML under `%APPDATA%\clipsmith\config.toml`. The settings window
+//! edits this file; the CLI reads it for defaults. Everything is clamped on
+//! load so a hand-edited typo can never produce a zero-length buffer or a
+//! 12 Mbps 4K stream on this GPU.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use windows::Win32::System::SystemInformation::GetLocalTime;
+
+use crate::audio::AudioConfig;
+use crate::encode::{Codec, EncoderConfig, RateControl};
+
+pub const DEFAULT_OUT_DIR: &str = "F:\\clips";
+pub const DEFAULT_SAVE_HOTKEY: &str = "Ctrl+Alt+F10";
+pub const DEFAULT_SHORT_HOTKEY: &str = "Ctrl+Alt+F9";
+
+// Limits shared by the settings window, the clamp pass and the hand-edited
+// TOML path, so all three agree on what "valid" means.
+pub const MIN_CLIP_SECS: f32 = 3.0;
+pub const MAX_CLIP_SECS: f32 = 180.0;
+pub const MIN_SHORT_CLIP_SECS: f32 = 2.0;
+pub const MIN_BITRATE_MBPS: f32 = 5.0;
+pub const MAX_BITRATE_MBPS: f32 = 120.0;
+pub const MIN_AUDIO_KBPS: u32 = 64;
+pub const MAX_AUDIO_KBPS: u32 = 320;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// Length of the clip saved by the main hotkey, in seconds.
+    pub clip_secs: f32,
+    /// Length saved by the secondary hotkey.
+    pub short_clip_secs: f32,
+    /// "hevc" or "h264".
+    pub codec: String,
+    pub fps: u32,
+    pub bitrate_mbps: f32,
+    /// "vbr", "quality" or "cbr".
+    pub rate_control: String,
+    pub quality: u32,
+    pub width: u32,
+    pub height: u32,
+    /// "primary" or a zero-based monitor index.
+    pub monitor: String,
+    /// Capture backend: "auto", "wgc" or "desktop_dup". Auto prefers Desktop
+    /// Duplication because Windows 10 cannot hide the WGC capture border.
+    pub capture: String,
+    pub audio_game: bool,
+    pub audio_mic: bool,
+    pub game_gain: f32,
+    pub mic_gain: f32,
+    pub audio_kbps: u32,
+    pub out_dir: String,
+    pub hotkey_save: String,
+    pub hotkey_short: String,
+    /// Start the buffer when Clipsmith launches. Turning this off is useful
+    /// when the tool should sit in the tray until asked.
+    pub autostart: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            clip_secs: 30.0,
+            short_clip_secs: 15.0,
+            codec: "hevc".into(),
+            fps: 120,
+            bitrate_mbps: 30.0,
+            rate_control: "vbr".into(),
+            quality: 70,
+            width: 1920,
+            height: 1080,
+            monitor: "primary".into(),
+            capture: "auto".into(),
+            audio_game: true,
+            audio_mic: false,
+            game_gain: 1.0,
+            mic_gain: 1.0,
+            audio_kbps: 192,
+            out_dir: DEFAULT_OUT_DIR.into(),
+            hotkey_save: DEFAULT_SAVE_HOTKEY.into(),
+            hotkey_short: DEFAULT_SHORT_HOTKEY.into(),
+            autostart: true,
+        }
+    }
+}
+
+impl Settings {
+    pub fn codec(&self) -> Codec {
+        match self.codec.as_str() {
+            "h264" => Codec::H264,
+            _ => Codec::Hevc,
+        }
+    }
+
+    pub fn rate_control(&self) -> RateControl {
+        RateControl::parse(&self.rate_control).unwrap_or(RateControl::PeakVbr)
+    }
+
+    pub fn capture_backend(&self) -> crate::capture::Backend {
+        crate::capture::Backend::parse(&self.capture).unwrap_or(crate::capture::Backend::Auto)
+    }
+
+    pub fn encoder_config(&self) -> EncoderConfig {
+        EncoderConfig {
+            width: (self.width & !1).max(2),
+            height: (self.height & !1).max(2),
+            fps: self.fps.clamp(1, 480),
+            // Round to whole kbps so the numbers on screen match the file.
+            bitrate: (((self.bitrate_mbps * 1e6) as u32) / 1000) * 1000,
+            codec: self.codec(),
+            gop_secs: 1,
+            rc: self.rate_control(),
+            quality: self.quality.min(100),
+        }
+    }
+
+    pub fn audio_config(&self) -> AudioConfig {
+        AudioConfig {
+            game: self.audio_game,
+            mic: self.audio_mic,
+            game_gain: self.game_gain,
+            mic_gain: self.mic_gain,
+            bitrate: self.audio_kbps.clamp(32, 512) * 1000,
+        }
+    }
+
+    /// Fix anything a human (or an older config) could have gotten wrong.
+    pub fn clamp(&mut self) {
+        self.clip_secs = self.clip_secs.clamp(MIN_CLIP_SECS, MAX_CLIP_SECS);
+        self.short_clip_secs = self
+            .short_clip_secs
+            .clamp(MIN_SHORT_CLIP_SECS, self.clip_secs);
+        self.fps = match self.fps {
+            0..=119 => 60,
+            120..=143 => 120,
+            144..=239 => 144,
+            240..=479 => 240,
+            _ => 480,
+        };
+        self.bitrate_mbps = self.bitrate_mbps.clamp(MIN_BITRATE_MBPS, MAX_BITRATE_MBPS);
+        self.quality = self.quality.min(100);
+        self.width = (self.width.clamp(640, 3840)) & !1;
+        self.height = (self.height.clamp(480, 2160)) & !1;
+        self.game_gain = self.game_gain.clamp(0.0, 8.0);
+        self.mic_gain = self.mic_gain.clamp(0.0, 8.0);
+        self.audio_kbps = self.audio_kbps.clamp(MIN_AUDIO_KBPS, MAX_AUDIO_KBPS);
+
+        if !matches!(self.codec.as_str(), "hevc" | "h264") {
+            self.codec = "hevc".into();
+        }
+        if !matches!(self.rate_control.as_str(), "vbr" | "quality" | "cbr") {
+            self.rate_control = "vbr".into();
+        }
+        if crate::capture::Backend::parse(&self.capture).is_none() {
+            self.capture = "auto".into();
+        }
+        if self.out_dir.trim().is_empty() {
+            self.out_dir = DEFAULT_OUT_DIR.into();
+        }
+        if Hotkey::parse(&self.hotkey_save).is_none() {
+            self.hotkey_save = DEFAULT_SAVE_HOTKEY.into();
+        }
+        if Hotkey::parse(&self.hotkey_short).is_none() {
+            self.hotkey_short = DEFAULT_SHORT_HOTKEY.into();
+        }
+    }
+
+    /// Whether changing to `other` requires restarting the capture pipeline.
+    /// Output folder and hotkeys can change live; encoder and buffer settings
+    /// cannot, because the ring is built around them.
+    pub fn recording_changed(&self, other: &Self) -> bool {
+        self.clip_secs != other.clip_secs
+            || self.codec != other.codec
+            || self.fps != other.fps
+            || self.bitrate_mbps != other.bitrate_mbps
+            || self.rate_control != other.rate_control
+            || self.quality != other.quality
+            || self.width != other.width
+            || self.height != other.height
+            || self.monitor != other.monitor
+            || self.capture != other.capture
+            || self.audio_game != other.audio_game
+            || self.audio_mic != other.audio_mic
+            || self.game_gain != other.game_gain
+            || self.mic_gain != other.mic_gain
+            || self.audio_kbps != other.audio_kbps
+    }
+
+    /// Unique path for the next clip, e.g. `F:\clips\clipsmith_2026-12-13_21-04-17.mp4`.
+    pub fn clip_path(&self, counter: u64) -> PathBuf {
+        let base = self.out_dir.trim();
+        let stamp = local_stamp();
+        let suffix = if counter > 0 {
+            format!("_{counter}")
+        } else {
+            String::new()
+        };
+        Path::new(base).join(format!("clipsmith_{stamp}{suffix}.mp4"))
+    }
+
+    pub fn load() -> (Self, Option<String>) {
+        let Some(path) = config_path() else {
+            return (
+                Self::default(),
+                Some("could not locate a settings directory".into()),
+            );
+        };
+        if !path.exists() {
+            return (Self::default(), None);
+        }
+        match std::fs::read_to_string(&path) {
+            Ok(text) => match toml::from_str::<Settings>(&text) {
+                Ok(mut s) => {
+                    s.clamp();
+                    (s, None)
+                }
+                Err(e) => (Self::default(), Some(format!("{}: {e}", path.display()))),
+            },
+            Err(e) => (Self::default(), Some(format!("{}: {e}", path.display()))),
+        }
+    }
+
+    pub fn save(&self) -> Result<()> {
+        let path = config_path().context("no settings directory")?;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+        }
+        let text = toml::to_string_pretty(self)?;
+        std::fs::write(&path, text).with_context(|| format!("write {}", path.display()))?;
+        Ok(())
+    }
+}
+
+pub fn data_dir() -> Option<PathBuf> {
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        return Some(PathBuf::from(appdata).join("clipsmith"));
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("clipsmith-data")))
+}
+
+pub fn config_path() -> Option<PathBuf> {
+    data_dir().map(|d| d.join("config.toml"))
+}
+
+/// Append one line to the rolling log. Deliberately best-effort: logging must
+/// never be the reason recording fails.
+pub fn log_line(msg: &str) {
+    let Some(dir) = data_dir() else { return };
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("clipsmith.log");
+    let too_big = std::fs::metadata(&path)
+        .map(|m| m.len() > 2_000_000)
+        .unwrap_or(false);
+    if too_big {
+        let _ = std::fs::remove_file(&path);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        use std::io::Write;
+        let _ = writeln!(f, "{}", msg);
+    }
+}
+
+fn local_stamp() -> String {
+    unsafe {
+        let t = GetLocalTime();
+        format!(
+            "{:04}-{:02}-{:02}_{:02}-{:02}-{:02}",
+            t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hotkeys
+// ---------------------------------------------------------------------------
+
+/// A parsed global hotkey. Modifier bits deliberately use the same values as
+/// Win32's `MOD_*` constants so the UI layer can hand them straight over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Hotkey {
+    pub mods: u32,
+    pub vk: u32,
+}
+
+const MOD_ALT: u32 = 1;
+const MOD_CONTROL: u32 = 2;
+const MOD_SHIFT: u32 = 4;
+const MOD_WIN: u32 = 8;
+
+impl Hotkey {
+    /// Parse strings like `Ctrl+Alt+F10`, `Shift+F9` or a bare `F8`.
+    ///
+    /// Bare keys are allowed, but registration refuses the ones Windows keeps
+    /// for itself (Win, Esc, Tab, Alt+Tab, ...); the UI surfaces that error.
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut mods = 0u32;
+        let mut key = None;
+        for token in text.split('+') {
+            let t = token.trim().to_ascii_lowercase();
+            if t.is_empty() {
+                return None;
+            }
+            match t.as_str() {
+                "ctrl" | "control" => mods |= MOD_CONTROL,
+                "alt" => mods |= MOD_ALT,
+                "shift" => mods |= MOD_SHIFT,
+                "win" | "super" | "meta" => mods |= MOD_WIN,
+                other => {
+                    if key.is_some() {
+                        return None;
+                    }
+                    key = Some(vk_for_key(other)?);
+                }
+            }
+        }
+        Some(Self { mods, vk: key? })
+    }
+
+    /// Keys Windows refuses to hand to other apps via `RegisterHotKey`.
+    /// `RegisterHotKey` itself rejects these; check them first so the error
+    /// message can explain why instead of blaming another application.
+    pub fn is_reserved(vk: u32) -> bool {
+        matches!(
+            vk,
+            0x09   // Tab
+            | 0x1B // Esc
+            | 0x20 // Space (Alt+Space is the system menu)
+            | 0x2C // PrintScreen
+            | 0x5B..=0x5F // Win keys
+        )
+    }
+
+    pub fn pretty(&self) -> String {
+        let mut out = String::new();
+        for (bit, name) in [
+            (MOD_CONTROL, "Ctrl"),
+            (MOD_ALT, "Alt"),
+            (MOD_SHIFT, "Shift"),
+            (MOD_WIN, "Win"),
+        ] {
+            if self.mods & bit != 0 {
+                if !out.is_empty() {
+                    out.push('+');
+                }
+                out.push_str(name);
+            }
+        }
+        if !out.is_empty() {
+            out.push('+');
+        }
+        out.push_str(&vk_name(self.vk));
+        out
+    }
+}
+
+fn vk_for_key(t: &str) -> Option<u32> {
+    if let Some(n) = t.strip_prefix('f') {
+        let n: u32 = n.parse().ok()?;
+        if (1..=24).contains(&n) {
+            return Some(0x70 + n - 1);
+        }
+        return None;
+    }
+    match t {
+        "space" => Some(0x20),
+        "tab" => Some(0x09),
+        "pause" => Some(0x13),
+        "printscreen" | "prtsc" => Some(0x2C),
+        "insert" | "ins" => Some(0x2D),
+        "delete" | "del" => Some(0x2E),
+        "home" => Some(0x24),
+        "end" => Some(0x23),
+        "pageup" | "pgup" => Some(0x21),
+        "pagedown" | "pgdn" => Some(0x22),
+        "`" | "grave" | "tilde" => Some(0xC0),
+        "-" | "minus" => Some(0xBD),
+        "=" | "equals" => Some(0xBB),
+        _ => {
+            let b = t.as_bytes();
+            if b.len() == 1 {
+                match b[0] {
+                    b'0'..=b'9' => return Some(0x30 + (b[0] - b'0') as u32),
+                    b'a'..=b'z' => return Some(0x41 + (b[0] - b'a') as u32),
+                    _ => {}
+                }
+            }
+            None
+        }
+    }
+}
+
+fn vk_name(vk: u32) -> String {
+    match vk {
+        0x70..=0x87 => format!("F{}", vk - 0x6F),
+        0x30..=0x39 => ((b'0' + (vk - 0x30) as u8) as char).to_string(),
+        0x41..=0x5A => ((b'A' + (vk - 0x41) as u8) as char).to_string(),
+        0x20 => "Space".into(),
+        0x09 => "Tab".into(),
+        0x13 => "Pause".into(),
+        0x2C => "PrintScreen".into(),
+        0x2D => "Insert".into(),
+        0x2E => "Delete".into(),
+        0x24 => "Home".into(),
+        0x23 => "End".into(),
+        0x21 => "PageUp".into(),
+        0x22 => "PageDown".into(),
+        0xC0 => "`".into(),
+        0xBD => "-".into(),
+        0xBB => "=".into(),
+        _ => format!("0x{vk:02X}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hotkeys_round_trip() {
+        let hk = Hotkey::parse("Ctrl+Alt+F10").unwrap();
+        assert_eq!(hk.vk, 0x79);
+        assert_eq!(hk.pretty(), "Ctrl+Alt+F10");
+
+        let hk = Hotkey::parse("shift + f9").unwrap();
+        assert_eq!(hk.pretty(), "Shift+F9");
+
+        let hk = Hotkey::parse("ctrl+alt+k").unwrap();
+        assert_eq!(hk.pretty(), "Ctrl+Alt+K");
+    }
+
+    #[test]
+    fn hotkeys_reject_bad_input() {
+        assert!(Hotkey::parse("").is_none());
+        let bare = Hotkey::parse("F8").unwrap();
+        assert_eq!(bare.mods, 0);
+        assert_eq!(bare.vk, 0x77);
+        assert_eq!(bare.pretty(), "F8");
+        assert!(Hotkey::parse("Ctrl+Alt").is_none());
+        assert!(Hotkey::parse("Ctrl+F25").is_none());
+        assert!(Hotkey::parse("Ctrl+Alt+F10+X").is_none());
+    }
+
+    #[test]
+    fn settings_clamp_keeps_values_sane() {
+        let mut s = Settings {
+            clip_secs: -4.0,
+            short_clip_secs: 999.0,
+            fps: 0,
+            bitrate_mbps: 1000.0,
+            audio_kbps: 5,
+            capture: "nonsense".into(),
+            ..Default::default()
+        };
+        s.clamp();
+        assert_eq!(s.clip_secs, 3.0);
+        assert!(s.short_clip_secs <= s.clip_secs);
+        assert_eq!(s.fps, 60);
+        assert_eq!(s.bitrate_mbps, 120.0);
+        assert_eq!(s.audio_kbps, 64);
+        assert_eq!(s.capture, "auto");
+    }
+
+    #[test]
+    fn settings_round_trip_through_toml() {
+        let mut s = Settings::default();
+        s.clip_secs = 42.0;
+        s.codec = "h264".into();
+        s.capture = "desktop_dup".into();
+        let text = toml::to_string_pretty(&s).unwrap();
+        let back: Settings = toml::from_str(&text).unwrap();
+        assert_eq!(back.clip_secs, 42.0);
+        assert_eq!(back.codec, "h264");
+        assert_eq!(back.capture_backend(), crate::capture::Backend::DesktopDup);
+        assert_eq!(back.hotkey_save, DEFAULT_SAVE_HOTKEY);
+        assert!(back.autostart);
+    }
+
+    #[test]
+    fn encoder_config_is_even_sized() {
+        let s = Settings {
+            width: 1921,
+            height: 1081,
+            ..Default::default()
+        };
+        let cfg = s.encoder_config();
+        assert_eq!(cfg.width % 2, 0);
+        assert_eq!(cfg.height % 2, 0);
+        assert_eq!(cfg.bitrate, 30_000_000);
+    }
+}
