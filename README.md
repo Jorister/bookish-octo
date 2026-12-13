@@ -68,6 +68,14 @@ hotkeys, or notification position applies immediately.
 | `toast_sound` | `true` | Play the click when a clip is saved |
 | `autostart` | `true` | Start the buffer when the app launches |
 
+### Notifications
+
+The toast is excluded from screen capture (Windows 10 2004 and later), so saving
+a clip a second after another one no longer burns the first toast into the new
+clip — the notification is on your screen but not in the file. The click is
+played through the default audio device, so it does end up in the buffer's
+audio track; turn off `toast_sound` (or the toast itself) if that matters.
+
 ### Filenames
 
 `filename` is a plain-text template, not a pattern language: each token below is
