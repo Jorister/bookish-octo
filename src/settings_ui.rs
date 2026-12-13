@@ -72,7 +72,7 @@ const CLIENT_H: i32 = 696;
 /// Shown (and opened) at the bottom left of the window. Static link: the app
 /// itself never touches the network.
 const REPO_URL: &str = "https://github.com/maxwhackem/vidyaclips";
-const REPO_LABEL: &str = "github.com/maxwhackem/vidyaclips";
+const REPO_LABEL: &str = "Github";
 
 /// Padding inside the help popup and the gap between it and the "?" button.
 const HELP_PAD: i32 = 14;
@@ -795,7 +795,8 @@ unsafe fn build(form: &mut Form, hwnd: HWND) {
         ID_GITHUB,
         26,
         670,
-        246,
+        // Only as wide as the word: a click anywhere in the control opens it.
+        52,
         16,
         f,
     );
