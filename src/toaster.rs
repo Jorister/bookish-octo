@@ -1,7 +1,7 @@
 //! A compact, Steam-style overlay notification: a dark, rounded, click-through
-//! window near the top-right corner of the screen, with a square app tile, a
-//! muted category line, and a bright detail line. Shown for a few seconds after
-//! a clip is saved, with a quiet click sound.
+//! window near the top-right corner of the screen, with a muted category line
+//! and a bright detail line. Shown for a few seconds after a clip is saved,
+//! with a quiet click sound.
 //!
 //! Plain Win32 with GDI painting, in the same spirit as `settings_ui.rs`:
 //! no toolkit, no webview, opens instantly.
@@ -14,8 +14,8 @@ use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, REC
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BeginPath, CLEARTYPE_QUALITY, CREATE_POLYGON_RGN_MODE, CreateFontW,
     CreateSolidBrush, DeleteObject, DEFAULT_CHARSET, DEFAULT_PITCH, EndPaint, EndPath, FillPath,
-    FillRect, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FrameRect, FW_NORMAL, HDC, HFONT,
-    HGDIOBJ, InvalidateRect, PAINTSTRUCT, PathToRegion, RoundRect, SelectObject,
+    FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FW_NORMAL, HDC, HFONT, HGDIOBJ, InvalidateRect,
+    PAINTSTRUCT, PathToRegion, RoundRect, SelectObject,
     SetBkMode, SetPolyFillMode, SetTextColor, TextOutW, TRANSPARENT,
 };
 use windows::Win32::System::Diagnostics::Debug::Beep;
@@ -51,7 +51,6 @@ pub fn play_click() {
 struct Toast {
     title: String,
     detail: String,
-    icon: HICON,
     font_title: HFONT,
     font_detail: HFONT,
     closing: bool,
@@ -65,9 +64,6 @@ impl Drop for Toast {
             }
             if !self.font_detail.0.is_null() {
                 let _ = DeleteObject(HGDIOBJ(self.font_detail.0));
-            }
-            if !self.icon.0.is_null() {
-                let _ = DestroyIcon(self.icon);
             }
         }
     }
@@ -109,11 +105,9 @@ pub fn show(tray: HWND, title: &str, detail: &str, sound: bool) {
             Ok(h) => h,
             Err(_) => return,
         };
-        let icon = LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
         let toast = Box::new(Toast {
             title: title.to_string(),
             detail: detail.to_string(),
-            icon,
             font_title: create_font(11.0, false),
             font_detail: create_font(13.5, true),
             closing: false,
@@ -273,58 +267,21 @@ unsafe fn paint(hdc: HDC, toast: &Toast) {
     let _ = SelectObject(hdc, old_brush);
     let _ = DeleteObject(bg.into());
 
-    // The reference uses a square piece of artwork on the left. Clipsmith
-    // doesn't have per-clip artwork, so use its app icon in a dark tile.
-    let tile = RECT {
-        left: 10,
-        top: 13,
-        right: 54,
-        bottom: 57,
-    };
-    let tile_brush = CreateSolidBrush(rgb(30, 39, 55));
-    let _ = FillRect(hdc, &tile, tile_brush);
-    let _ = DeleteObject(HGDIOBJ(tile_brush.0));
-    if !toast.icon.0.is_null() {
-        let _ = DrawIconEx(hdc, 10, 13, toast.icon, 44, 44, 0, None, DI_NORMAL);
-    }
-
-    // A small capture/window glyph marks the muted category line, mirroring
-    // the screenshot icon that precedes "Screenshot Taken" in the reference.
-    let glyph = RECT {
-        left: 66,
-        top: 19,
-        right: 78,
-        bottom: 28,
-    };
-    let glyph_brush = CreateSolidBrush(rgb(130, 140, 153));
-    let _ = FrameRect(hdc, &glyph, glyph_brush);
-    let glyph_bar = RECT {
-        left: 68,
-        top: 21,
-        right: 76,
-        bottom: 23,
-    };
-    let _ = FillRect(hdc, &glyph_bar, glyph_brush);
-    let glyph_screen = RECT {
-        left: 69,
-        top: 24,
-        right: 75,
-        bottom: 26,
-    };
-    let _ = FillRect(hdc, &glyph_screen, glyph_brush);
-    let _ = DeleteObject(HGDIOBJ(glyph_brush.0));
+    // Text-only layout: remove the artwork and capture glyph, and use the
+    // freed space for a wider detail line.
+    let text_x = 16;
 
     // Muted category/title line and the brighter, slightly heavier detail.
     let old_font = SelectObject(hdc, HGDIOBJ(toast.font_title.0));
     let _ = SetBkMode(hdc, TRANSPARENT);
     let _ = SetTextColor(hdc, rgb(148, 157, 168));
-    let title_wide = fit_line(&toast.title, 30);
-    let _ = TextOutW(hdc, 82, 17, &title_wide);
+    let title_wide = fit_line(&toast.title, 36);
+    let _ = TextOutW(hdc, text_x, 17, &title_wide);
 
     let old_font2 = SelectObject(hdc, HGDIOBJ(toast.font_detail.0));
     let _ = SetTextColor(hdc, rgb(239, 241, 245));
-    let detail_wide = fit_line(&toast.detail, 28);
-    let _ = TextOutW(hdc, 66, 37, &detail_wide);
+    let detail_wide = fit_line(&toast.detail, 34);
+    let _ = TextOutW(hdc, text_x, 37, &detail_wide);
     let _ = SelectObject(hdc, old_font2);
     let _ = SelectObject(hdc, old_font);
 }
