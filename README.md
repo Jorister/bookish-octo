@@ -18,7 +18,7 @@ costs a few percent of the GPU and about 170 MB of RAM for a 30 second buffer.
 3. Play in **windowed** or **borderless/windowed fullscreen** mode.
 4. Press the recording hotkey (`Ctrl+Alt+F10` by default) to save the last 30
    seconds, or the short hotkey (`Ctrl+Alt+F9`) for the last 15. Both are
-   configurable in Settings. A toast shows the saved clip's name and size (it
+   configurable in Settings. A toast shows the saved clip's name and length (it
    can be turned off, and its sound too, in Settings).
 
 The first time it runs, VidyaClips asks where clips should go and remembers the

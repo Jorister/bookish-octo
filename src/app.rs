@@ -534,17 +534,9 @@ impl App {
                     .file_name()
                     .map(|n| n.to_string_lossy().to_string())
                     .unwrap_or_default();
-                let detail = format!(
-                    "{} · {:.1} s · {:.0} MB{}",
-                    name,
-                    report.span_secs,
-                    report.bytes as f64 / 1e6,
-                    if report.audio_frames > 0 {
-                        " · with audio"
-                    } else {
-                        ""
-                    }
-                );
+                // Name and length only: the size and the audio track are in
+                // the log for anyone who needs them, not on screen.
+                let detail = format!("{} · {:.1} s", name, report.span_secs);
                 self.balloon("Clip saved", &detail, false);
             }
             UiEvent::SaveFailed { path, error } => {

@@ -1110,7 +1110,11 @@ unsafe fn test_toast(form: &Form) {
         .parse()
         .unwrap_or(form.settings.toast_y);
     let template = text_of(form.c.filename);
-    let detail = preview_filename(&template);
+    let detail = format!(
+        "{} · {:.1} s",
+        preview_filename(&template),
+        form.settings.clip_secs
+    );
     crate::toaster::show(
         "Clip saved",
         &detail,
