@@ -81,7 +81,6 @@ const HELP_GAP: i32 = 6;
 /// Shown in the popup behind the filename "?". One token per line: this is the
 /// only place the list lives, so it can be as long as it needs to be.
 const TOKEN_HELP: &str = "Plain text, replaced when you save:\n\
-%vidyaclips% = vidyaclips\n\
 %fulldate% = 2026-12-13\n\
 %time% = 20-01-44\n\
 %year% = 2026\n\
