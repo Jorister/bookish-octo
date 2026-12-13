@@ -71,50 +71,114 @@ const CLIENT_H: i32 = 696;
 const REPO_URL: &str = "https://github.com/maxwhackem/vidyaclips";
 const REPO_LABEL: &str = "github.com/maxwhackem/vidyaclips";
 
-// Tooltip messages and styles from commctrl.h. Spelled out here so the balloon
-// needs nothing beyond the window APIs this file already uses.
-const TTM_ADDTOOLW: u32 = WM_USER + 50;
-const TTM_SETMAXTIPWIDTH: u32 = WM_USER + 24;
-const TTM_SETDELAYTIME: u32 = WM_USER + 3;
-/// TTDT_AUTOPOP: how long the balloon stays up once it appears.
-const TTDT_AUTOPOP: usize = 2;
-const TTS_ALWAYSTIP: u32 = 0x0001;
-const TTS_BALLOON: u32 = 0x0040;
-const TTF_IDISHWND: u32 = 0x0001;
-const TTF_SUBCLASS: u32 = 0x0010;
-/// Width limit that lets the balloon wrap onto several lines.
-const TOOLTIP_WIDTH: i32 = 330;
+/// Padding inside the help popup and the gap between it and the "?" button.
+const HELP_PAD: i32 = 14;
+const HELP_GAP: i32 = 6;
 
-/// Shown in the balloon behind the filename "?". One token per line, so the
-/// list stays readable without a paragraph of help text in the window.
-const TOKEN_HELP: &str = "Tokens are plain text, replaced when you save:\r\n\
-%vidyaclips% = vidyaclips\r\n\
-%fulldate% = 2026-12-13\r\n\
-%time% = 20-01-44\r\n\
-%year% = 2026   %month% = 12   %day% = 13\r\n\
-%hour% = 20   %minute% = 01   %second% = 44\r\n\
-%windowname% = title of the window in front\r\n\
-%process% = its program, e.g. SonsOfTheForest\r\n\
+/// Shown in the popup behind the filename "?". One token per line: this is the
+/// only place the list lives, so it can be as long as it needs to be.
+const TOKEN_HELP: &str = "Plain text, replaced when you save:\n\
+%vidyaclips% = vidyaclips\n\
+%fulldate% = 2026-12-13\n\
+%time% = 20-01-44\n\
+%year% = 2026\n\
+%month% = 12\n\
+%day% = 13\n\
+%hour% = 20\n\
+%minute% = 01\n\
+%second% = 44\n\
+%windowname% = title of the window in front\n\
+%process% = its program, e.g. SonsOfTheForest\n\
 Anything else is kept exactly as typed.";
 
-/// `TTTOOLINFOW` from commctrl.h, declared by hand because windows-rs only
-/// exposes it behind a feature this app otherwise does not need. comctl32 reads
-/// most of these fields, so the compiler cannot see them used.
-#[repr(C)]
-#[allow(dead_code)]
-struct ToolInfoW {
-    cb_size: u32,
-    flags: u32,
+/// Metrics the popup needs while painting, handed to it through GWLP_USERDATA
+/// so the window procedure needs no globals.
+struct HelpLayout {
+    font: HFONT,
+    line_height: i32,
+}
+
+/// 0x00BBGGRR packed colour, like Win32's RGB macro.
+const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
+    COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
+}
+
+unsafe extern "system" fn help_proc(
     hwnd: HWND,
-    /// With TTF_IDISHWND this is the control the balloon points at.
-    id: usize,
-    rect: RECT,
-    hinst: HINSTANCE,
-    text: PWSTR,
+    msg: u32,
+    wparam: WPARAM,
     lparam: LPARAM,
-    reserved: *mut c_void,
-    /// comctl32 keeps internal state here; the struct has to include it.
-    scratch: [u16; 80],
+) -> LRESULT {
+    match msg {
+        WM_PAINT => {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const HelpLayout;
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            if !hdc.is_invalid() && !ptr.is_null() {
+                paint_help(hwnd, hdc, &*ptr);
+            }
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        // Any click dismisses it; the "?" button brings it back.
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            LRESULT(0)
+        }
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_DESTROY => {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut HelpLayout;
+            if !ptr.is_null() {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                drop(Box::from_raw(ptr));
+            }
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe fn paint_help(hwnd: HWND, hdc: HDC, layout: &HelpLayout) {
+    let mut rect = RECT::default();
+    let _ = GetClientRect(hwnd, &mut rect);
+    // One pixel frame, like a classic Windows tooltip.
+    let border = CreateSolidBrush(rgb(128, 128, 128));
+    let _ = FrameRect(hdc, &rect, border);
+    let _ = DeleteObject(border.into());
+
+    let old_font = SelectObject(hdc, HGDIOBJ(layout.font.0));
+    let _ = SetBkMode(hdc, TRANSPARENT);
+    let _ = SetTextColor(hdc, rgb(16, 16, 16));
+    for (i, line) in TOKEN_HELP.lines().enumerate() {
+        let text = wide(line);
+        let y = HELP_PAD + i as i32 * layout.line_height;
+        let _ = TextOutW(hdc, HELP_PAD, y, &text[..text.len() - 1]);
+    }
+    let _ = SelectObject(hdc, old_font);
+}
+
+fn register_help_class() -> Result<()> {
+    static READY: AtomicBool = AtomicBool::new(false);
+    if READY.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    unsafe {
+        let instance = HINSTANCE(GetModuleHandleW(None)?.0);
+        let wc = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(help_proc),
+            hInstance: instance,
+            // The brush lives as long as the class does, like the system one.
+            hbrBackground: CreateSolidBrush(rgb(255, 255, 225)),
+            lpszClassName: w!("VidyaClipsHelp"),
+            ..Default::default()
+        };
+        if RegisterClassW(&wc) == 0 {
+            bail!("RegisterClassW(VidyaClipsHelp) failed");
+        }
+    }
+    READY.store(true, Ordering::Relaxed);
+    Ok(())
 }
 
 /// Posted to the tray window when this window goes away. Sending a message
@@ -146,6 +210,7 @@ struct Controls {
     toast_enabled: HWND,
     toast_sound: HWND,
     filename: HWND,
+    help_button: HWND,
     link: HWND,
     autostart: HWND,
 }
@@ -159,15 +224,20 @@ pub struct Form {
     font: HFONT,
     c: Controls,
     monitors: Vec<(String, String)>,
-    /// Text buffer the tooltip points at; owned here so it outlives the window.
-    help: Vec<u16>,
+    /// The token popup, once it has been opened at least once.
+    help_hwnd: HWND,
+    /// Underlined copy of the UI font, so the repository link reads as a link.
+    font_link: HFONT,
 }
 
 impl Drop for Form {
     fn drop(&mut self) {
-        if !self.font.0.is_null() {
-            unsafe {
+        unsafe {
+            if !self.font.0.is_null() {
                 let _ = DeleteObject(HGDIOBJ(self.font.0));
+            }
+            if !self.font_link.0.is_null() {
+                let _ = DeleteObject(HGDIOBJ(self.font_link.0));
             }
         }
     }
@@ -186,7 +256,8 @@ pub unsafe fn open(app: *mut App, settings: Settings) -> Result<()> {
         hwnd: HWND::default(),
         font: create_font(),
         c: Controls::default(),
-        help: Vec::new(),
+        help_hwnd: HWND::default(),
+        font_link: create_font_with(true),
     });
     let form_ptr = Box::into_raw(form);
 
@@ -259,6 +330,11 @@ fn register_class() -> Result<()> {
 }
 
 fn create_font() -> HFONT {
+    create_font_with(false)
+}
+
+/// Same face and size as the rest of the window, optionally underlined.
+fn create_font_with(underline: bool) -> HFONT {
     unsafe {
         CreateFontW(
             -13,
@@ -267,7 +343,7 @@ fn create_font() -> HFONT {
             0,
             FW_NORMAL.0 as i32,
             0,
-            0,
+            if underline { 1 } else { 0 },
             0,
             DEFAULT_CHARSET,
             FONT_OUTPUT_PRECISION(0),
@@ -658,9 +734,9 @@ unsafe fn build(form: &mut Form, hwnd: HWND) {
     );
 
     label(hwnd, "Filename", 26, 496, 50, 18, f);
-    // The token list lives in a balloon tooltip instead of a label, so it can be
-    // as long as it needs to be without being clipped by the group box.
-    let help_button = button(hwnd, "?", ID_FILENAME_HELP, 78, 491, 22, 26, false, f);
+    // The token list lives in a popup behind this button instead of a label, so
+    // it can be as long as it needs to be without being clipped by the group.
+    form.c.help_button = button(hwnd, "?", ID_FILENAME_HELP, 78, 491, 22, 26, false, f);
     form.c.filename = edit(hwnd, &s.filename, ID_FILENAME, 104, 493, 274, 23, f);
     button(
         hwnd,
@@ -673,7 +749,6 @@ unsafe fn build(form: &mut Form, hwnd: HWND) {
         false,
         f,
     );
-    token_tooltip(form, hwnd, help_button);
 
     group(hwnd, "Notifications", 12, 548, 462, 96, f);
     label(hwnd, "Toast position", 26, 570, 78, 18, f);
@@ -722,6 +797,14 @@ unsafe fn build(form: &mut Form, hwnd: HWND) {
         16,
         f,
     );
+    if !form.font_link.0.is_null() {
+        SendMessageW(
+            form.c.link,
+            WM_SETFONT,
+            Some(WPARAM(form.font_link.0 as usize)),
+            Some(LPARAM(1)),
+        );
+    }
 
     // --- populate ---------------------------------------------------------
     combo_add(form.c.codec, "HEVC (H.265)");
@@ -919,61 +1002,86 @@ unsafe fn collect(form: &Form) -> Result<Settings, String> {
     Ok(s)
 }
 
-/// Create the balloon that lists the filename tokens. It appears when the
-/// pointer rests on the "?" button, like a Windows help bubble, and stays up
-/// long enough to read.
-unsafe fn token_tooltip(form: &mut Form, parent: HWND, anchor: HWND) {
-    // The tool points at this buffer for as long as the window lives.
-    form.help = TOKEN_HELP.encode_utf16().chain(std::iter::once(0)).collect();
-    let tip = match CreateWindowExW(
-        WS_EX_TOPMOST,
-        w!("tooltips_class32"),
+/// Show or hide the token list. Clicking "?" toggles it; clicking the popup, or
+/// moving or deactivating the settings window, dismisses it.
+unsafe fn toggle_help(form: &mut Form) {
+    let was_visible = !form.help_hwnd.0.is_null() && IsWindowVisible(form.help_hwnd).as_bool();
+    if !form.help_hwnd.0.is_null() {
+        let _ = DestroyWindow(form.help_hwnd);
+        form.help_hwnd = HWND::default();
+    }
+    if was_visible || register_help_class().is_err() {
+        return;
+    }
+
+    let mut button = RECT::default();
+    if GetWindowRect(form.c.help_button, &mut button).is_err() {
+        return;
+    }
+
+    // Measure the widest line so nothing wraps and nothing is clipped.
+    let hdc = GetDC(None);
+    if hdc.is_invalid() {
+        return;
+    }
+    let old_font = SelectObject(hdc, HGDIOBJ(form.font.0));
+    let mut text_width = 0;
+    let mut line_height = 0;
+    for line in TOKEN_HELP.lines() {
+        let text = wide(line);
+        let mut size = SIZE::default();
+        let _ = GetTextExtentPoint32W(hdc, &text[..text.len() - 1], &mut size);
+        text_width = text_width.max(size.cx);
+        line_height = line_height.max(size.cy);
+    }
+    let _ = SelectObject(hdc, old_font);
+    let _ = ReleaseDC(None, hdc);
+
+    let lines = TOKEN_HELP.lines().count() as i32;
+    let line_height = line_height.max(14) + 5;
+    let width = text_width + HELP_PAD * 2;
+    let height = lines * line_height + HELP_PAD * 2;
+
+    // Below the button, unless that would run off the bottom of the screen.
+    let mut x = button.left;
+    let mut y = button.bottom + HELP_GAP;
+    if y + height > GetSystemMetrics(SM_CYSCREEN) {
+        y = (button.top - height - HELP_GAP).max(0);
+    }
+    x = x.min((GetSystemMetrics(SM_CXSCREEN) - width).max(0)).max(0);
+
+    let hwnd = match CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        w!("VidyaClipsHelp"),
         PCWSTR::null(),
-        WS_POPUP | WINDOW_STYLE(TTS_ALWAYSTIP | TTS_BALLOON),
-        0,
-        0,
-        0,
-        0,
-        Some(parent),
+        WS_POPUP,
+        x,
+        y,
+        width,
+        height,
+        Some(form.hwnd),
         None,
         None,
         None,
     ) {
         Ok(hwnd) => hwnd,
-        // No balloon just means the "?" does nothing; the field still works.
         Err(_) => return,
     };
-    SendMessageW(
-        tip,
-        TTM_SETMAXTIPWIDTH,
-        Some(WPARAM(0)),
-        Some(LPARAM(TOOLTIP_WIDTH as isize)),
-    );
-    SendMessageW(
-        tip,
-        TTM_SETDELAYTIME,
-        Some(WPARAM(TTDT_AUTOPOP)),
-        Some(LPARAM(20_000)),
-    );
+    let layout = Box::new(HelpLayout {
+        font: form.font,
+        line_height,
+    });
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(layout) as isize);
+    form.help_hwnd = hwnd;
+    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    let _ = UpdateWindow(hwnd);
+}
 
-    let mut info = ToolInfoW {
-        cb_size: std::mem::size_of::<ToolInfoW>() as u32,
-        flags: TTF_IDISHWND | TTF_SUBCLASS,
-        hwnd: parent,
-        id: anchor.0 as usize,
-        rect: RECT::default(),
-        hinst: HINSTANCE::default(),
-        text: PWSTR(form.help.as_mut_ptr()),
-        lparam: LPARAM(0),
-        reserved: std::ptr::null_mut(),
-        scratch: [0; 80],
-    };
-    SendMessageW(
-        tip,
-        TTM_ADDTOOLW,
-        Some(WPARAM(0)),
-        Some(LPARAM(&mut info as *mut ToolInfoW as isize)),
-    );
+/// Hide the popup if it is up: the window moved or lost focus.
+unsafe fn hide_help(form: &Form) {
+    if !form.help_hwnd.0.is_null() && IsWindowVisible(form.help_hwnd).as_bool() {
+        let _ = ShowWindow(form.help_hwnd, SW_HIDE);
+    }
 }
 
 fn toast_position_value(index: i32) -> &'static str {
@@ -1178,6 +1286,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     set_text(form.c.filename, DEFAULT_FILENAME);
                     LRESULT(0)
                 }
+                ID_FILENAME_HELP => {
+                    toggle_help(form);
+                    LRESULT(0)
+                }
                 ID_TOAST_TEST => {
                     test_toast(form);
                     LRESULT(0)
@@ -1202,6 +1314,30 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             };
             SetTextColor(hdc, color);
             LRESULT(COLOR_BTNFACE.0 as isize + 1)
+        }
+        WM_SETCURSOR => {
+            // A hand cursor over the repository link is the other half of the
+            // "this is clickable" cue, next to the underline.
+            let child = HWND(wparam.0 as *mut c_void);
+            if (lparam.0 & 0xffff) as u32 == HTCLIENT && child == form.c.link {
+                if let Ok(hand) = LoadCursorW(None, IDC_HAND) {
+                    SetCursor(Some(hand));
+                }
+                return LRESULT(1);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_ACTIVATE => {
+            // Leaving the window (or clicking another app) closes the popup.
+            if wparam.0 & 0xffff == 0 {
+                hide_help(form);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_MOVE => {
+            // A popup left behind by a dragged window looks broken.
+            hide_help(form);
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_CLOSE => {
             let _ = DestroyWindow(hwnd);

@@ -74,8 +74,8 @@ hotkeys, or notification position applies immediately.
 replaced with its value when the clip is written, and everything else is kept as
 typed. The default, `%vidyaclips%_%fulldate%_%time%`, produces
 `vidyaclips_2026-12-13_20-01-44.mp4`. The Settings window has a *Default* button
-that restores it, a `?` button next to the field lists every token in a balloon,
-and *Test toast* shows a sample with the template you typed.
+that restores it, a `?` button next to the field opens a small popup listing
+every token, and *Test toast* shows a sample with the template you typed.
 
 | Token | Becomes |
 | --- | --- |
