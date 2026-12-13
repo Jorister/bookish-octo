@@ -16,6 +16,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
 use windows::Win32::UI::Shell::{
     BIF_EDITBOX, BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, SHBrowseForFolderW,
     SHGetPathFromIDListW,
@@ -51,9 +52,12 @@ const ID_MIC_GAIN: i32 = 123;
 const ID_AUDIO_KBPS: i32 = 124;
 const ID_OUT: i32 = 130;
 const ID_BROWSE: i32 = 131;
+const ID_TOAST_POSITION: i32 = 132;
+const ID_TOAST_X: i32 = 133;
+const ID_TOAST_Y: i32 = 134;
 
 const CLIENT_W: i32 = 486;
-const CLIENT_H: i32 = 604;
+const CLIENT_H: i32 = 700;
 
 /// Posted to the tray window when this window goes away. Sending a message
 /// instead of calling back into `App` keeps the two window procedures from
@@ -78,6 +82,9 @@ struct Controls {
     mic_gain: HWND,
     audio_kbps: HWND,
     out: HWND,
+    toast_position: HWND,
+    toast_x: HWND,
+    toast_y: HWND,
     autostart: HWND,
 }
 
@@ -295,6 +302,42 @@ unsafe fn edit(p: HWND, text: &str, id: i32, x: i32, y: i32, w: i32, h: i32, fon
     )
 }
 
+/// A read-only edit control that captures the next key combination instead of
+/// requiring users to type a hotkey string.
+unsafe fn hotkey_edit(
+    parent: HWND,
+    text: &str,
+    id: i32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    font: HFONT,
+) -> HWND {
+    let hwnd = child(
+        parent,
+        w!("EDIT"),
+        text,
+        WS_CHILD
+            | WS_VISIBLE
+            | WS_TABSTOP
+            | WS_BORDER
+            | WINDOW_STYLE(ES_AUTOHSCROLL as u32 | ES_READONLY as u32),
+        id,
+        x,
+        y,
+        w,
+        h,
+        font,
+    );
+    if !hwnd.0.is_null() {
+        let old_proc = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, old_proc);
+        SetWindowLongPtrW(hwnd, GWLP_WNDPROC, hotkey_edit_proc as usize as isize);
+    }
+    hwnd
+}
+
 unsafe fn combo(p: HWND, id: i32, x: i32, y: i32, w: i32, font: HFONT) -> HWND {
     child(
         p,
@@ -433,9 +476,9 @@ unsafe fn build(form: &mut Form, hwnd: HWND) {
     label(hwnd, "seconds", 372, 36, 52, 18, f);
 
     label(hwnd, "Full hotkey", 26, 64, 82, 18, f);
-    form.c.hotkey_full = edit(hwnd, &s.hotkey_save, ID_HOTKEY_FULL, 112, 61, 96, 23, f);
+    form.c.hotkey_full = hotkey_edit(hwnd, &s.hotkey_save, ID_HOTKEY_FULL, 112, 61, 96, 23, f);
     label(hwnd, "Short hotkey", 232, 64, 90, 18, f);
-    form.c.hotkey_short = edit(hwnd, &s.hotkey_short, ID_HOTKEY_SHORT, 326, 61, 96, 23, f);
+    form.c.hotkey_short = hotkey_edit(hwnd, &s.hotkey_short, ID_HOTKEY_SHORT, 326, 61, 96, 23, f);
 
     form.c.autostart = check(
         hwnd,
@@ -444,6 +487,15 @@ unsafe fn build(form: &mut Form, hwnd: HWND) {
         26,
         90,
         340,
+        f,
+    );
+    label(
+        hwnd,
+        "Click a hotkey box, then press a key or combination.",
+        26,
+        110,
+        420,
+        16,
         f,
     );
 
@@ -539,8 +591,25 @@ unsafe fn build(form: &mut Form, hwnd: HWND) {
         f,
     );
 
-    button(hwnd, "Save", ID_SAVE, 274, 564, 90, 28, true, f);
-    button(hwnd, "Cancel", ID_CANCEL, 374, 564, 90, 28, false, f);
+    group(hwnd, "Notifications", 12, 558, 462, 86, f);
+    label(hwnd, "Toast position", 26, 584, 78, 18, f);
+    form.c.toast_position = combo(hwnd, ID_TOAST_POSITION, 108, 581, 150, f);
+    label(hwnd, "X", 270, 584, 16, 18, f);
+    form.c.toast_x = edit(hwnd, &s.toast_x.to_string(), ID_TOAST_X, 288, 581, 54, 23, f);
+    label(hwnd, "Y", 352, 584, 16, 18, f);
+    form.c.toast_y = edit(hwnd, &s.toast_y.to_string(), ID_TOAST_Y, 370, 581, 54, 23, f);
+    label(
+        hwnd,
+        "Custom X/Y are pixels from the screen's upper-left corner.",
+        26,
+        612,
+        430,
+        18,
+        f,
+    );
+
+    button(hwnd, "Save", ID_SAVE, 274, 660, 90, 28, true, f);
+    button(hwnd, "Cancel", ID_CANCEL, 374, 660, 90, 28, false, f);
 
     // --- populate ---------------------------------------------------------
     combo_add(form.c.codec, "HEVC (H.265)");
@@ -587,6 +656,24 @@ unsafe fn build(form: &mut Form, hwnd: HWND) {
         _ => 0,
     };
     combo_select(form.c.capture, capture_index);
+
+    for position in [
+        "Top right",
+        "Top left",
+        "Bottom right",
+        "Bottom left",
+        "Custom coordinates",
+    ] {
+        combo_add(form.c.toast_position, position);
+    }
+    let toast_position_index = match s.toast_position.as_str() {
+        "top_left" => 1,
+        "bottom_right" => 2,
+        "bottom_left" => 3,
+        "custom" => 4,
+        _ => 0,
+    };
+    combo_select(form.c.toast_position, toast_position_index);
 
     set_check(form.c.game, s.audio_game);
     set_check(form.c.mic, s.audio_mic);
@@ -701,6 +788,20 @@ unsafe fn collect(form: &Form) -> Result<Settings, String> {
         return Err("Choose a folder for clips.".into());
     }
 
+    s.toast_position = match combo_index(form.c.toast_position) {
+        1 => "top_left",
+        2 => "bottom_right",
+        3 => "bottom_left",
+        4 => "custom",
+        _ => "top_right",
+    }
+    .into();
+    s.toast_x = parse_num(text_of(form.c.toast_x), "Custom toast X")?;
+    s.toast_y = parse_num(text_of(form.c.toast_y), "Custom toast Y")?;
+    if !(0..=32_767).contains(&s.toast_x) || !(0..=32_767).contains(&s.toast_y) {
+        return Err("Custom toast coordinates must be between 0 and 32767 pixels.".into());
+    }
+
     s.autostart = check_state(form.c.autostart);
 
     s.clamp();
@@ -708,8 +809,103 @@ unsafe fn collect(form: &Form) -> Result<Settings, String> {
 }
 
 // ---------------------------------------------------------------------------
-// Window procedure
+// Hotkey capture / window procedure
 // ---------------------------------------------------------------------------
+
+unsafe extern "system" fn hotkey_edit_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN) {
+        let vk = wparam.0 as u32;
+        // Modifier keys are only part of a chord; wait for the non-modifier
+        // key before updating the field.
+        if matches!(vk, 0x10 | 0x11 | 0x12 | 0x5B | 0x5C) {
+            return LRESULT(0);
+        }
+        if vk == 0x0D || vk == 0x1B {
+            // Preserve Enter = Save and Escape = Cancel dialog behavior.
+        } else if let Some(key) = hotkey_key_name(vk) {
+            let mut parts = Vec::with_capacity(4);
+            if key_down(0x11) {
+                parts.push("Ctrl");
+            }
+            if key_down(0x12) {
+                parts.push("Alt");
+            }
+            if key_down(0x10) {
+                parts.push("Shift");
+            }
+            if key_down(0x5B) || key_down(0x5C) {
+                parts.push("Win");
+            }
+            parts.push(&key);
+            let candidate = parts.join("+");
+            if let Some(hotkey) = Hotkey::parse(&candidate) {
+                let text = wide(&hotkey.pretty());
+                let _ = SetWindowTextW(hwnd, PCWSTR(text.as_ptr()));
+            }
+            return LRESULT(0);
+        } else {
+            // Ignore unsupported keys rather than letting the edit control
+            // insert arbitrary text into the binding.
+            return LRESULT(0);
+        }
+    }
+
+    if matches!(msg, WM_CHAR | WM_SYSCHAR) {
+        return LRESULT(0);
+    }
+    if matches!(msg, WM_KEYUP | WM_SYSKEYUP)
+        && matches!(wparam.0 as u32, 0x10 | 0x11 | 0x12 | 0x5B | 0x5C)
+    {
+        return LRESULT(0);
+    }
+
+    let old_proc = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    if old_proc == 0 {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    CallWindowProcW(
+        Some(std::mem::transmute(old_proc)),
+        hwnd,
+        msg,
+        wparam,
+        lparam,
+    )
+}
+
+fn key_down(vk: i32) -> bool {
+    unsafe { GetKeyState(vk) as u16 & 0x8000 != 0 }
+}
+
+fn hotkey_key_name(vk: u32) -> Option<String> {
+    if (0x41..=0x5A).contains(&vk) || (0x30..=0x39).contains(&vk) {
+        return char::from_u32(vk).map(|key| key.to_string());
+    }
+    if (0x70..=0x87).contains(&vk) {
+        return Some(format!("F{}", vk - 0x6F));
+    }
+    let name = match vk {
+        0x09 => "Tab",
+        0x13 => "Pause",
+        0x20 => "Space",
+        0x2C => "PrintScreen",
+        0x2D => "Insert",
+        0x2E => "Delete",
+        0x21 => "PageUp",
+        0x22 => "PageDown",
+        0x23 => "End",
+        0x24 => "Home",
+        0xBD => "-",
+        0xBB => "=",
+        0xC0 => "`",
+        _ => return None,
+    };
+    Some(name.to_string())
+}
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == WM_NCCREATE {

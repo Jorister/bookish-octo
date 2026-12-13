@@ -1,6 +1,6 @@
-//! A small Steam-style overlay notification: a dark, rounded, click-through
-//! window near the top-right corner of the screen with an icon, a muted title
-//! and a white detail line. Shown for a few seconds after a clip is saved,
+//! A compact, Steam-style overlay notification: a dark, rounded, click-through
+//! window near the top-right corner of the screen, with a muted category line
+//! and a bright detail line. Shown for a few seconds after a clip is saved,
 //! with a quiet click sound.
 //!
 //! Plain Win32 with GDI painting, in the same spirit as `settings_ui.rs`:
@@ -14,9 +14,9 @@ use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, REC
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BeginPath, CLEARTYPE_QUALITY, CREATE_POLYGON_RGN_MODE, CreateFontW,
     CreateSolidBrush, DeleteObject, DEFAULT_CHARSET, DEFAULT_PITCH, EndPaint, EndPath, FillPath,
-    FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FW_NORMAL, HBRUSH, HDC, HFONT, HGDIOBJ,
-    InvalidateRect, PAINTSTRUCT, PathToRegion, RoundRect, SelectObject, SetBkMode, SetPolyFillMode,
-    SetTextColor, TextOutW, TRANSPARENT,
+    FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FW_NORMAL, HDC, HFONT, HGDIOBJ, InvalidateRect,
+    PAINTSTRUCT, PathToRegion, RoundRect, SelectObject,
+    SetBkMode, SetPolyFillMode, SetTextColor, TextOutW, TRANSPARENT,
 };
 use windows::Win32::System::Diagnostics::Debug::Beep;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -51,7 +51,6 @@ pub fn play_click() {
 struct Toast {
     title: String,
     detail: String,
-    icon: HICON,
     font_title: HFONT,
     font_detail: HFONT,
     closing: bool,
@@ -66,16 +65,21 @@ impl Drop for Toast {
             if !self.font_detail.0.is_null() {
                 let _ = DeleteObject(HGDIOBJ(self.font_detail.0));
             }
-            if !self.icon.0.is_null() {
-                let _ = DestroyIcon(self.icon);
-            }
         }
     }
 }
 
 /// Show a toast, replacing any toast currently on screen. The click plays only
 /// when `sound` is set (clip saved), not for warnings.
-pub fn show(tray: HWND, title: &str, detail: &str, sound: bool) {
+pub fn show(
+    tray: HWND,
+    title: &str,
+    detail: &str,
+    sound: bool,
+    location: &str,
+    custom_x: i32,
+    custom_y: i32,
+) {
     if register_class().is_err() {
         return;
     }
@@ -109,30 +113,31 @@ pub fn show(tray: HWND, title: &str, detail: &str, sound: bool) {
             Ok(h) => h,
             Err(_) => return,
         };
-        let icon = LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
         let toast = Box::new(Toast {
             title: title.to_string(),
             detail: detail.to_string(),
-            icon,
-            font_title: create_font(11.0, true),
-            font_detail: create_font(13.5, false),
+            font_title: create_font(11.0, false),
+            font_detail: create_font(13.5, true),
             closing: false,
         });
         let ptr = Box::into_raw(toast);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
-        position(hwnd);
+        position(hwnd, location, custom_x, custom_y);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), FULL_ALPHA, LWA_ALPHA);
         let _ = InvalidateRect(Some(hwnd), None, true);
 
         // Close timer: posts back to the tray window, which owns everything.
         let (tx, rx) = mpsc::channel::<()>();
-        let tray_thread = tray;
+        // HWND wraps a raw pointer and isn't Send; pass its opaque numeric
+        // value to the timer thread and reconstruct it only for the Win32 call.
+        let tray_token = tray.0 as usize;
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(LIFETIME_MS));
             let _ = tx.send(());
             if rx.recv().is_ok() {
-                let _ = PostMessageW(Some(tray_thread), WM_APP_TOAST_CLOSED, WPARAM(1), LPARAM(0));
+                let tray_hwnd = HWND(tray_token as *mut _);
+                let _ = PostMessageW(Some(tray_hwnd), WM_APP_TOAST_CLOSED, WPARAM(1), LPARAM(0));
             }
         });
         if sound {
@@ -155,20 +160,23 @@ pub fn begin_close(hwnd: HWND, tray: HWND) {
         }
         (*ptr).closing = true;
         let (tx, rx) = mpsc::channel::<()>();
+        let toast_token = hwnd.0 as usize;
         std::thread::spawn(move || {
             for i in 1..=FADE_STEPS {
                 std::thread::sleep(std::time::Duration::from_millis(FADE_MS / FADE_STEPS as u64));
                 let alpha = FULL_ALPHA.saturating_mul((FADE_STEPS - i) as u8) / FADE_STEPS as u8;
+                let toast_hwnd = HWND(toast_token as *mut _);
                 unsafe {
-                    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+                    let _ = SetLayeredWindowAttributes(toast_hwnd, COLORREF(0), alpha, LWA_ALPHA);
                 }
             }
             let _ = tx.send(());
         });
-        let tray_thread = tray;
+        let tray_token = tray.0 as usize;
         std::thread::spawn(move || {
             if rx.recv().is_ok() {
-                let _ = PostMessageW(Some(tray_thread), WM_APP_TOAST_CLOSED, WPARAM(1), LPARAM(0));
+                let tray_hwnd = HWND(tray_token as *mut _);
+                let _ = PostMessageW(Some(tray_hwnd), WM_APP_TOAST_CLOSED, WPARAM(1), LPARAM(0));
             }
         });
     }
@@ -190,13 +198,20 @@ pub fn find() -> HWND {
     unsafe { FindWindowW(w!("ClipsmithToast"), PCWSTR::null()).unwrap_or_default() }
 }
 
-unsafe fn position(hwnd: HWND) {
+unsafe fn position(hwnd: HWND, location: &str, custom_x: i32, custom_y: i32) {
     let mut rect = RECT::default();
     if GetClientRect(GetDesktopWindow(), &mut rect).is_err() {
         return;
     }
-    let x = rect.right - W - MARGIN;
-    let y = MARGIN;
+    let max_x = (rect.right - W).max(0);
+    let max_y = (rect.bottom - H).max(0);
+    let (x, y) = match location {
+        "top_left" => (MARGIN.min(max_x), MARGIN.min(max_y)),
+        "bottom_left" => (MARGIN.min(max_x), (rect.bottom - H - MARGIN).max(0)),
+        "bottom_right" => ((rect.right - W - MARGIN).max(0), (rect.bottom - H - MARGIN).max(0)),
+        "custom" => (custom_x.clamp(0, max_x), custom_y.clamp(0, max_y)),
+        _ => ((rect.right - W - MARGIN).max(0), MARGIN.min(max_y)),
+    };
     let _ = SetWindowPos(hwnd, Some(HWND_TOP), x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
 }
 
@@ -252,16 +267,12 @@ const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
 }
 
 unsafe fn paint(hdc: HDC, toast: &Toast) {
-    // The window is exactly W x H; use the constants directly.
-    let w = W;
-    let h = H;
-
-    // Rounded dark body.
-    let bg = CreateSolidBrush(rgb(24, 26, 29));
+    // Rounded dark body, close to the compact Steam notification treatment.
+    let bg = CreateSolidBrush(rgb(20, 24, 31));
     let old_brush = SelectObject(hdc, HGDIOBJ::from(bg));
     let _ = SetPolyFillMode(hdc, CREATE_POLYGON_RGN_MODE(2)); // ALTERNATE
     BeginPath(hdc);
-    let _ = RoundRect(hdc, 0, 0, w, h, 12, 12);
+    let _ = RoundRect(hdc, 0, 0, W, H, 12, 12);
     EndPath(hdc);
     let region = PathToRegion(hdc);
     if !region.0.is_null() {
@@ -269,39 +280,37 @@ unsafe fn paint(hdc: HDC, toast: &Toast) {
         let _ = DeleteObject(HGDIOBJ(region.0));
     }
     let _ = SelectObject(hdc, old_brush);
-    let _ = DeleteObject(HBRUSH(bg.0));
+    let _ = DeleteObject(bg.into());
 
-    // Icon on the left.
-    let has_icon = !toast.icon.0.is_null();
-    if has_icon {
-        let _ = DrawIconEx(
-            hdc,
-            10,
-            (h / 2 - 24) as i32,
-            toast.icon,
-            48,
-            48,
-            0,
-            None,
-            DI_NORMAL,
-        );
-    }
-    let text_x = if has_icon { 66 } else { 12 };
+    // Text-only layout: remove the artwork and capture glyph, and use the
+    // freed space for a wider detail line.
+    let text_x = 16;
 
-    // Title line, muted grey.
+    // Muted category/title line and the brighter, slightly heavier detail.
     let old_font = SelectObject(hdc, HGDIOBJ(toast.font_title.0));
     let _ = SetBkMode(hdc, TRANSPARENT);
-    let _ = SetTextColor(hdc, rgb(158, 163, 170));
-    let title_wide: Vec<u16> = toast.title.encode_utf16().collect();
-    let _ = TextOutW(hdc, text_x, 10, &title_wide);
+    let _ = SetTextColor(hdc, rgb(148, 157, 168));
+    let title_wide = fit_line(&toast.title, 36);
+    let _ = TextOutW(hdc, text_x, 17, &title_wide);
 
-    // Detail line, white, slightly larger.
     let old_font2 = SelectObject(hdc, HGDIOBJ(toast.font_detail.0));
-    let _ = SetTextColor(hdc, rgb(240, 242, 245));
-    let detail_wide: Vec<u16> = toast.detail.encode_utf16().collect();
-    let _ = TextOutW(hdc, text_x, 32, &detail_wide);
+    let _ = SetTextColor(hdc, rgb(239, 241, 245));
+    let detail_wide = fit_line(&toast.detail, 34);
+    let _ = TextOutW(hdc, text_x, 37, &detail_wide);
     let _ = SelectObject(hdc, old_font2);
     let _ = SelectObject(hdc, old_font);
+}
+
+/// Keep both lines inside the compact toast without cutting a UTF-16 surrogate
+/// pair when a long filename or warning needs to be shortened.
+fn fit_line(text: &str, max_chars: usize) -> Vec<u16> {
+    let mut chars = text.chars();
+    let mut fitted: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        fitted.pop();
+        fitted.push('…');
+    }
+    fitted.encode_utf16().collect()
 }
 
 fn register_class() -> Result<()> {

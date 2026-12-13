@@ -19,8 +19,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
 };
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_WARNING, NIM_ADD, NIM_DELETE,
-    NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+    Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
@@ -642,7 +642,15 @@ impl App {
             return;
         }
         let sound = !warning && title == "Clip saved";
-        toaster::show(self.hwnd, title, body, sound);
+        toaster::show(
+            self.hwnd,
+            title,
+            body,
+            sound,
+            &self.settings.toast_position,
+            self.settings.toast_x,
+            self.settings.toast_y,
+        );
     }
 
     fn on_tray(&mut self, event: u32) {
