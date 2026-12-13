@@ -7,6 +7,8 @@
 
 use std::path::{Path, PathBuf};
 
+use std::ffi::c_void;
+
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::CloseHandle;
@@ -14,6 +16,8 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
+use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::UI::Shell::{FOLDERID_Videos, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
 };
@@ -22,7 +26,36 @@ use windows::core::PWSTR;
 use crate::audio::AudioConfig;
 use crate::encode::{Codec, EncoderConfig, RateControl};
 
-pub const DEFAULT_OUT_DIR: &str = "F:\\clips";
+/// Where clips go unless the user picked a folder: the Windows Videos folder.
+///
+/// The first-run prompt asks the question; this is the answer when it is
+/// cancelled or cannot be shown, and the fallback for an empty setting.
+pub fn default_out_dir() -> String {
+    unsafe {
+        if let Ok(path) = SHGetKnownFolderPath(&FOLDERID_Videos, KF_FLAG_DEFAULT, None) {
+            let mut len = 0;
+            if !path.0.is_null() {
+                while *path.0.add(len) != 0 {
+                    len += 1;
+                }
+            }
+            let text = if len == 0 {
+                String::new()
+            } else {
+                String::from_utf16_lossy(std::slice::from_raw_parts(path.0, len))
+            };
+            CoTaskMemFree(Some(path.0 as *const c_void));
+            if !text.is_empty() {
+                return text;
+            }
+        }
+    }
+    match std::env::var("USERPROFILE") {
+        Ok(profile) if !profile.is_empty() => format!("{profile}\\Videos"),
+        _ => ".".into(),
+    }
+}
+
 /// Window name, date and time: `Sons of the Forest_2026-12-13_20-01-44`.
 /// With nothing in front the name falls back to `2026-12-13_20-01-44`.
 pub const DEFAULT_FILENAME: &str = "%windowname%_%fulldate%_%time%";
@@ -107,7 +140,7 @@ impl Default for Settings {
             game_gain: 1.0,
             mic_gain: 1.0,
             audio_kbps: 192,
-            out_dir: DEFAULT_OUT_DIR.into(),
+            out_dir: default_out_dir(),
             filename: DEFAULT_FILENAME.into(),
             toast_enabled: true,
             toast_sound: true,
@@ -192,7 +225,7 @@ impl Settings {
             self.capture = "auto".into();
         }
         if self.out_dir.trim().is_empty() {
-            self.out_dir = DEFAULT_OUT_DIR.into();
+            self.out_dir = default_out_dir();
         }
         if self.filename.trim().is_empty() {
             self.filename = DEFAULT_FILENAME.into();
@@ -244,7 +277,7 @@ impl Settings {
             || self.audio_kbps != other.audio_kbps
     }
 
-    /// Unique path for the next clip, e.g. `F:\clips\vidyaclips_2026-12-13_21-04-17.mp4`.
+    /// Unique path for the next clip, e.g. `C:\Users\you\Videos\vidyaclips_2026-12-13_21-04-17.mp4`.
     ///
     /// `counter` only appears for the second and later clip with the same name,
     /// which keeps colliding templates (a fixed name like `clip`) usable.
@@ -306,6 +339,12 @@ impl Settings {
             },
             Err(e) => (Self::default(), Some(format!("{}: {e}", path.display()))),
         }
+    }
+
+    /// Whether a settings file exists yet. False on the very first run, which
+    /// is when the folder question is still unanswered.
+    pub fn stored() -> bool {
+        config_path().is_some_and(|path| path.exists())
     }
 
     pub fn save(&self) -> Result<()> {
