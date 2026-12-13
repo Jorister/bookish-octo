@@ -578,7 +578,8 @@ impl App {
     }
 
     fn tray_add(&mut self) -> Result<()> {
-        let icon = unsafe { LoadIconW(None, IDI_APPLICATION) }?;
+        let instance = HINSTANCE(unsafe { GetModuleHandleW(None)?.0 });
+        let icon = unsafe { LoadIconW(Some(instance), PCWSTR(1 as *const u16)) }?;
         let mut nid = self.base_nid();
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid.uCallbackMessage = WM_APP_TRAY;
@@ -834,7 +835,7 @@ fn register_tray_class(instance: HINSTANCE) -> Result<()> {
         let wc = WNDCLASSW {
             lpfnWndProc: Some(tray_wndproc),
             hInstance: instance,
-            hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
+            hIcon: LoadIconW(Some(instance), PCWSTR(1 as *const u16)).unwrap_or_default(),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             hbrBackground: HBRUSH::default(),
             lpszClassName: w!("ClipsmithTray"),

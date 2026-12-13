@@ -178,7 +178,7 @@ fn register_class() -> Result<()> {
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(wndproc),
             hInstance: instance,
-            hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
+            hIcon: LoadIconW(Some(instance), PCWSTR(1 as *const u16)).unwrap_or_default(),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             // COLOR_BTNFACE + 1 asks Windows for the dialog-face brush.
             hbrBackground: HBRUSH((COLOR_BTNFACE.0 as isize + 1) as *mut c_void),
