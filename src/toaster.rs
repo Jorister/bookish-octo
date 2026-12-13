@@ -10,12 +10,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 
 use anyhow::Result;
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BeginPath, CLEARTYPE_QUALITY, CREATE_POLYGON_RGN_MODE, CreateFontW,
     CreateSolidBrush, DeleteObject, DEFAULT_CHARSET, DEFAULT_PITCH, EndPaint, EndPath, FillPath,
-    FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FW_NORMAL, HDC, HFONT, HGDIOBJ, InvalidateRect,
-    PAINTSTRUCT, PathToRegion, RoundRect, SelectObject,
+    FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FW_NORMAL, GetDC, GetTextExtentPoint32W, HDC,
+    HFONT, HGDIOBJ, InvalidateRect, PAINTSTRUCT, PathToRegion, ReleaseDC, RoundRect, SelectObject,
     SetBkMode, SetPolyFillMode, SetTextColor, TextOutW, TRANSPARENT,
 };
 use windows::Win32::System::Diagnostics::Debug::Beep;
@@ -30,8 +32,19 @@ pub const WM_APP_TOAST_CLOSED: u32 = WM_APP + 5;
 pub const WM_APP_TOAST_FADE: u32 = WM_APP + 6;
 
 const W: i32 = 283;
-const H: i32 = 70;
+/// One-line toast (title + detail) and the taller variant used when the
+/// filename needs a second line.
+const H_ONE_LINE: i32 = 70;
+const H_TWO_LINES: i32 = 92;
 const MARGIN: i32 = 16;
+/// Text starts 16 px from the left and stops the same distance from the right.
+const TEXT_LEFT: i32 = 16;
+const TEXT_WIDTH: i32 = W - TEXT_LEFT * 2;
+/// Baseline distance between the two detail lines.
+const LINE_HEIGHT: i32 = 21;
+/// The detail never grows past two lines; older filenames stay readable and the
+/// toast never covers the screen.
+const MAX_DETAIL_LINES: usize = 2;
 const LIFETIME_MS: u64 = 4000;
 /// Fade-out duration before the window is destroyed.
 const FADE_MS: u64 = 350;
@@ -50,7 +63,9 @@ pub fn play_click() {
 
 struct Toast {
     title: String,
-    detail: String,
+    /// Pre-wrapped detail text: one entry per visible line.
+    lines: Vec<String>,
+    height: i32,
     font_title: HFONT,
     font_detail: HFONT,
     closing: bool,
@@ -95,6 +110,17 @@ pub fn show(
             }
         }
 
+        // Measure the detail line before the window exists: a long filename has
+        // to wrap onto a second line instead of being cut at the edge.
+        let font_title = create_font(11.0, false);
+        let font_detail = create_font(13.5, true);
+        let lines = wrap_detail(detail, font_detail);
+        let height = if lines.len() > 1 {
+            H_TWO_LINES
+        } else {
+            H_ONE_LINE
+        };
+
         let style = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT;
         let hwnd = match CreateWindowExW(
             style,
@@ -104,25 +130,35 @@ pub fn show(
             0,
             0,
             W,
-            H,
+            height,
             None,
             None,
             Some(instance),
             None,
         ) {
             Ok(h) => h,
-            Err(_) => return,
+            Err(_) => {
+                // No window means no Toast owner, so release the fonts here.
+                if !font_title.0.is_null() {
+                    let _ = DeleteObject(HGDIOBJ(font_title.0));
+                }
+                if !font_detail.0.is_null() {
+                    let _ = DeleteObject(HGDIOBJ(font_detail.0));
+                }
+                return;
+            }
         };
         let toast = Box::new(Toast {
             title: title.to_string(),
-            detail: detail.to_string(),
-            font_title: create_font(11.0, false),
-            font_detail: create_font(13.5, true),
+            lines,
+            height,
+            font_title,
+            font_detail,
             closing: false,
         });
         let ptr = Box::into_raw(toast);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
-        position(hwnd, location, custom_x, custom_y);
+        position(hwnd, location, custom_x, custom_y, height);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), FULL_ALPHA, LWA_ALPHA);
         let _ = InvalidateRect(Some(hwnd), None, true);
@@ -198,17 +234,26 @@ pub fn find() -> HWND {
     unsafe { FindWindowW(w!("VidyaClipsToast"), PCWSTR::null()).unwrap_or_default() }
 }
 
-unsafe fn position(hwnd: HWND, location: &str, custom_x: i32, custom_y: i32) {
+unsafe fn position(
+    hwnd: HWND,
+    location: &str,
+    custom_x: i32,
+    custom_y: i32,
+    height: i32,
+) {
     let mut rect = RECT::default();
     if GetClientRect(GetDesktopWindow(), &mut rect).is_err() {
         return;
     }
     let max_x = (rect.right - W).max(0);
-    let max_y = (rect.bottom - H).max(0);
+    let max_y = (rect.bottom - height).max(0);
     let (x, y) = match location {
         "top_left" => (MARGIN.min(max_x), MARGIN.min(max_y)),
-        "bottom_left" => (MARGIN.min(max_x), (rect.bottom - H - MARGIN).max(0)),
-        "bottom_right" => ((rect.right - W - MARGIN).max(0), (rect.bottom - H - MARGIN).max(0)),
+        "bottom_left" => (MARGIN.min(max_x), (rect.bottom - height - MARGIN).max(0)),
+        "bottom_right" => (
+            (rect.right - W - MARGIN).max(0),
+            (rect.bottom - height - MARGIN).max(0),
+        ),
         "custom" => (custom_x.clamp(0, max_x), custom_y.clamp(0, max_y)),
         _ => ((rect.right - W - MARGIN).max(0), MARGIN.min(max_y)),
     };
@@ -272,7 +317,7 @@ unsafe fn paint(hdc: HDC, toast: &Toast) {
     let old_brush = SelectObject(hdc, HGDIOBJ::from(bg));
     let _ = SetPolyFillMode(hdc, CREATE_POLYGON_RGN_MODE(2)); // ALTERNATE
     BeginPath(hdc);
-    let _ = RoundRect(hdc, 0, 0, W, H, 12, 12);
+    let _ = RoundRect(hdc, 0, 0, W, toast.height, 12, 12);
     EndPath(hdc);
     let region = PathToRegion(hdc);
     if !region.0.is_null() {
@@ -282,35 +327,130 @@ unsafe fn paint(hdc: HDC, toast: &Toast) {
     let _ = SelectObject(hdc, old_brush);
     let _ = DeleteObject(bg.into());
 
-    // Text-only layout: remove the artwork and capture glyph, and use the
-    // freed space for a wider detail line.
-    let text_x = 16;
+    // Text-only layout: no artwork, so the detail line can use the full width.
+    let text_x = TEXT_LEFT;
 
     // Muted category/title line and the brighter, slightly heavier detail.
     let old_font = SelectObject(hdc, HGDIOBJ(toast.font_title.0));
     let _ = SetBkMode(hdc, TRANSPARENT);
     let _ = SetTextColor(hdc, rgb(148, 157, 168));
-    let title_wide = fit_line(&toast.title, 36);
+    let title_wide = truncate_to_width(hdc, &toast.title.chars().collect::<Vec<_>>());
     let _ = TextOutW(hdc, text_x, 17, &title_wide);
 
     let old_font2 = SelectObject(hdc, HGDIOBJ(toast.font_detail.0));
     let _ = SetTextColor(hdc, rgb(239, 241, 245));
-    let detail_wide = fit_line(&toast.detail, 34);
-    let _ = TextOutW(hdc, text_x, 37, &detail_wide);
+    for (i, line) in toast.lines.iter().enumerate() {
+        let y = 37 + i as i32 * LINE_HEIGHT;
+        let wide: Vec<u16> = line.encode_utf16().collect();
+        let _ = TextOutW(hdc, text_x, y, &wide);
+    }
     let _ = SelectObject(hdc, old_font2);
     let _ = SelectObject(hdc, old_font);
 }
 
-/// Keep both lines inside the compact toast without cutting a UTF-16 surrogate
-/// pair when a long filename or warning needs to be shortened.
-fn fit_line(text: &str, max_chars: usize) -> Vec<u16> {
-    let mut chars = text.chars();
-    let mut fitted: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        fitted.pop();
-        fitted.push('…');
+/// Split the detail text into at most [`MAX_DETAIL_LINES`] lines that fit the
+/// toast width. Breaking after `_`, `-` or `.` keeps timestamps and filenames
+/// readable; a single word that is still too long is cut with an ellipsis.
+unsafe fn wrap_detail(text: &str, font: HFONT) -> Vec<String> {
+    if text.is_empty() {
+        return vec![String::new()];
     }
-    fitted.encode_utf16().collect()
+    let hdc = GetDC(None);
+    if hdc.is_invalid() {
+        return vec![text.to_string()];
+    }
+    let old_font = SelectObject(hdc, HGDIOBJ(font.0));
+
+    let mut lines: Vec<String> = Vec::new();
+    let mut rest: Vec<char> = text.chars().collect();
+    loop {
+        let fits = text_width(hdc, &rest) <= TEXT_WIDTH;
+        let last_allowed = lines.len() + 1 >= MAX_DETAIL_LINES;
+        if fits {
+            lines.push(rest.iter().collect());
+            break;
+        }
+        if last_allowed {
+            lines.push(truncate_to_width(hdc, &rest));
+            break;
+        }
+        let fit = largest_prefix(hdc, &rest);
+        if fit == 0 {
+            lines.push("…".to_string());
+            break;
+        }
+        // Prefer a break at a separator, but only when it does not leave a
+        // stub of a first line. The separator itself is dropped below, so
+        // "vidyaclips_2026-12-13_20-01-44.mp4" breaks into two clean halves.
+        let cut = rest[..fit]
+            .iter()
+            .rposition(|c| matches!(c, '_' | '-' | '.' | ' '))
+            .filter(|pos| *pos > fit / 2)
+            .unwrap_or(fit);
+        lines.push(rest[..cut].iter().collect());
+        rest = rest[cut..].to_vec();
+        // The separator already ended the previous line, so a leading one here
+        // would only look broken.
+        while rest.first().is_some_and(|c| matches!(c, '_' | '-' | '.' | ' ')) {
+            rest.remove(0);
+        }
+        if rest.is_empty() {
+            break;
+        }
+    }
+
+    let _ = SelectObject(hdc, old_font);
+    let _ = ReleaseDC(None, hdc);
+    lines
+}
+
+/// Cut `chars` down to `TEXT_WIDTH`, ending with an ellipsis when text was
+/// dropped. Never splits a `char`, so UTF-16 pairs stay intact.
+unsafe fn truncate_to_width(hdc: HDC, chars: &[char]) -> String {
+    if text_width(hdc, chars) <= TEXT_WIDTH {
+        return chars.iter().collect();
+    }
+    let mut fit = largest_prefix(hdc, chars);
+    loop {
+        if fit == 0 {
+            return "…".to_string();
+        }
+        // "…" is wider than an average character, so dropping one character is
+        // not always enough to stay inside the toast.
+        let mut text: String = chars.iter().take(fit).collect();
+        text.pop();
+        text.push('…');
+        let wide: Vec<char> = text.chars().collect();
+        if text_width(hdc, &wide) <= TEXT_WIDTH {
+            return text;
+        }
+        fit -= 1;
+    }
+}
+
+/// Number of leading `chars` that fit in one line. Binary search over a handful
+/// of widths is plenty for a filename.
+unsafe fn largest_prefix(hdc: HDC, chars: &[char]) -> usize {
+    let (mut low, mut high) = (0usize, chars.len());
+    while low < high {
+        let mid = (low + high).div_ceil(2);
+        if text_width(hdc, &chars[..mid]) <= TEXT_WIDTH {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    low
+}
+
+unsafe fn text_width(hdc: HDC, chars: &[char]) -> i32 {
+    if chars.is_empty() {
+        return 0;
+    }
+    let wide: Vec<u16> = chars.iter().collect::<String>().encode_utf16().collect();
+    let mut size = SIZE::default();
+    let _ = GetTextExtentPoint32W(hdc, &wide, &mut size);
+    size.cx
 }
 
 fn register_class() -> Result<()> {

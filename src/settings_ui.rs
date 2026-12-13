@@ -8,18 +8,18 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, bail};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CLEARTYPE_QUALITY, COLOR_BTNFACE, CreateFontW, DEFAULT_CHARSET, DEFAULT_PITCH, DeleteObject,
     FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FW_NORMAL, HBRUSH, HDC, HFONT, HGDIOBJ, SetBkMode,
-    TRANSPARENT,
+    SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
 use windows::Win32::UI::Shell::{
     BIF_EDITBOX, BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, SHBrowseForFolderW,
-    SHGetPathFromIDListW,
+    SHGetPathFromIDListW, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, PWSTR, w};
@@ -27,8 +27,8 @@ use windows::core::{PCWSTR, PWSTR, w};
 use crate::app::App;
 use crate::capture::monitors;
 use crate::config::{
-    Hotkey, MAX_AUDIO_KBPS, MAX_BITRATE_MBPS, MAX_CLIP_SECS, MIN_AUDIO_KBPS, MIN_BITRATE_MBPS,
-    MIN_CLIP_SECS, MIN_SHORT_CLIP_SECS, Settings,
+    DEFAULT_FILENAME, Hotkey, MAX_AUDIO_KBPS, MAX_BITRATE_MBPS, MAX_CLIP_SECS, MIN_AUDIO_KBPS,
+    MIN_BITRATE_MBPS, MIN_CLIP_SECS, MIN_SHORT_CLIP_SECS, Settings, preview_filename,
 };
 
 const ID_SAVE: i32 = 1; // IDOK, so Enter works through IsDialogMessage
@@ -55,9 +55,20 @@ const ID_BROWSE: i32 = 131;
 const ID_TOAST_POSITION: i32 = 132;
 const ID_TOAST_X: i32 = 133;
 const ID_TOAST_Y: i32 = 134;
+const ID_FILENAME: i32 = 135;
+const ID_TOAST_ENABLED: i32 = 136;
+const ID_TOAST_SOUND: i32 = 137;
+const ID_TOAST_TEST: i32 = 138;
+const ID_GITHUB: i32 = 139;
+const ID_FILENAME_DEFAULT: i32 = 140;
 
 const CLIENT_W: i32 = 486;
-const CLIENT_H: i32 = 700;
+const CLIENT_H: i32 = 716;
+
+/// Shown (and opened) at the bottom left of the window. Static link: the app
+/// itself never touches the network.
+const REPO_URL: &str = "https://github.com/maxwhackem/vidyaclips";
+const REPO_LABEL: &str = "github.com/maxwhackem/vidyaclips";
 
 /// Posted to the tray window when this window goes away. Sending a message
 /// instead of calling back into `App` keeps the two window procedures from
@@ -85,6 +96,10 @@ struct Controls {
     toast_position: HWND,
     toast_x: HWND,
     toast_y: HWND,
+    toast_enabled: HWND,
+    toast_sound: HWND,
+    filename: HWND,
+    link: HWND,
     autostart: HWND,
 }
 
@@ -467,7 +482,7 @@ unsafe fn build(form: &mut Form, hwnd: HWND) {
     let f = form.font;
     let s = form.settings.clone();
 
-    group(hwnd, "Buffer", 12, 12, 462, 114, f);
+    group(hwnd, "Buffer", 12, 12, 462, 108, f);
     label(hwnd, "Clip length", 26, 36, 78, 18, f);
     form.c.clip = edit(hwnd, &num(s.clip_secs), ID_CLIP, 108, 33, 56, 23, f);
     label(hwnd, "seconds", 170, 36, 52, 18, f);
@@ -485,7 +500,7 @@ unsafe fn build(form: &mut Form, hwnd: HWND) {
         "Start the buffer automatically when VidyaClips launches",
         ID_AUTOSTART,
         26,
-        90,
+        88,
         340,
         f,
     );
@@ -493,91 +508,92 @@ unsafe fn build(form: &mut Form, hwnd: HWND) {
         hwnd,
         "Click a hotkey box, then press a key or combination.",
         26,
-        110,
+        104,
         420,
         16,
         f,
     );
 
-    group(hwnd, "Video", 12, 138, 462, 182, f);
-    label(hwnd, "Codec", 26, 162, 44, 18, f);
-    form.c.codec = combo(hwnd, ID_CODEC, 76, 159, 130, f);
-    label(hwnd, "Frame rate", 226, 162, 66, 18, f);
-    form.c.fps = combo(hwnd, ID_FPS, 296, 159, 74, f);
+    group(hwnd, "Video", 12, 128, 462, 174, f);
+    label(hwnd, "Codec", 26, 152, 44, 18, f);
+    form.c.codec = combo(hwnd, ID_CODEC, 76, 149, 130, f);
+    label(hwnd, "Frame rate", 226, 152, 66, 18, f);
+    form.c.fps = combo(hwnd, ID_FPS, 296, 149, 74, f);
 
-    label(hwnd, "Bitrate", 26, 194, 44, 18, f);
-    form.c.bitrate = edit(hwnd, &num(s.bitrate_mbps), ID_BITRATE, 76, 191, 56, 23, f);
-    label(hwnd, "Mbps", 138, 194, 44, 18, f);
-    label(hwnd, "Rate control", 226, 194, 72, 18, f);
-    form.c.rate_control = combo(hwnd, ID_RATE_CONTROL, 304, 191, 150, f);
+    label(hwnd, "Bitrate", 26, 182, 44, 18, f);
+    form.c.bitrate = edit(hwnd, &num(s.bitrate_mbps), ID_BITRATE, 76, 179, 56, 23, f);
+    label(hwnd, "Mbps", 138, 182, 44, 18, f);
+    label(hwnd, "Rate control", 226, 182, 72, 18, f);
+    form.c.rate_control = combo(hwnd, ID_RATE_CONTROL, 304, 179, 150, f);
 
-    label(hwnd, "Display", 26, 226, 44, 18, f);
-    form.c.monitor = combo(hwnd, ID_MONITOR, 76, 223, 240, f);
+    label(hwnd, "Display", 26, 212, 44, 18, f);
+    form.c.monitor = combo(hwnd, ID_MONITOR, 76, 209, 240, f);
+    // One short line: the old wrapped sentence broke "1920x1080" in half.
     label(
         hwnd,
-        "Encode size is fixed at 1920x1080 (scaled if needed).",
+        &format!("Encodes at {}x{}", s.width, s.height),
         322,
-        226,
+        212,
         148,
-        34,
+        18,
         f,
     );
 
-    label(hwnd, "Capture", 26, 258, 60, 18, f);
-    form.c.capture = combo(hwnd, ID_CAPTURE, 90, 255, 340, f);
+    label(hwnd, "Capture", 26, 242, 60, 18, f);
+    form.c.capture = combo(hwnd, ID_CAPTURE, 90, 239, 340, f);
 
-    group(hwnd, "Audio", 12, 332, 462, 130, f);
-    form.c.game = check(hwnd, "System audio", ID_GAME, 26, 356, 130, f);
-    label(hwnd, "Volume", 196, 356, 48, 18, f);
+    group(hwnd, "Audio", 12, 310, 462, 126, f);
+    form.c.game = check(hwnd, "System audio", ID_GAME, 26, 334, 130, f);
+    label(hwnd, "Volume", 196, 334, 48, 18, f);
     form.c.game_gain = edit(
         hwnd,
         &format!("{:.2}", s.game_gain),
         ID_GAME_GAIN,
         250,
-        353,
+        331,
         50,
         23,
         f,
     );
 
-    form.c.mic = check(hwnd, "Microphone", ID_MIC, 26, 380, 120, f);
-    label(hwnd, "Volume", 196, 380, 48, 18, f);
+    form.c.mic = check(hwnd, "Microphone", ID_MIC, 26, 358, 120, f);
+    label(hwnd, "Volume", 196, 358, 48, 18, f);
     form.c.mic_gain = edit(
         hwnd,
         &format!("{:.2}", s.mic_gain),
         ID_MIC_GAIN,
         250,
-        377,
+        355,
         50,
         23,
         f,
     );
 
-    label(hwnd, "Audio bitrate", 26, 408, 78, 18, f);
+    label(hwnd, "Audio bitrate", 26, 386, 78, 18, f);
     form.c.audio_kbps = edit(
         hwnd,
         &s.audio_kbps.to_string(),
         ID_AUDIO_KBPS,
         110,
-        405,
+        383,
         56,
         23,
         f,
     );
-    label(hwnd, "kbps", 172, 408, 40, 18, f);
+    label(hwnd, "kbps", 172, 386, 40, 18, f);
     label(
         hwnd,
         "AAC-LC, 48 kHz stereo. Volume 1.00 leaves the source untouched.",
         26,
-        432,
+        410,
         430,
-        18,
+        16,
         f,
     );
 
-    group(hwnd, "Output", 12, 474, 462, 76, f);
-    label(hwnd, "Folder", 26, 498, 40, 18, f);
-    form.c.out = edit(hwnd, &s.out_dir, ID_OUT, 70, 495, 298, 23, f);
+    group(hwnd, "Output", 12, 444, 462, 116, f);
+    label(hwnd, "Folder", 26, 468, 40, 18, f);
+    form.c.out = edit(hwnd, &s.out_dir, ID_OUT, 70, 465, 298, 23, f);
     child(
         hwnd,
         w!("BUTTON"),
@@ -585,31 +601,83 @@ unsafe fn build(form: &mut Form, hwnd: HWND) {
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
         ID_BROWSE,
         376,
-        493,
+        463,
         82,
         26,
         f,
     );
 
-    group(hwnd, "Notifications", 12, 558, 462, 86, f);
-    label(hwnd, "Toast position", 26, 584, 78, 18, f);
-    form.c.toast_position = combo(hwnd, ID_TOAST_POSITION, 108, 581, 150, f);
-    label(hwnd, "X", 270, 584, 16, 18, f);
-    form.c.toast_x = edit(hwnd, &s.toast_x.to_string(), ID_TOAST_X, 288, 581, 54, 23, f);
-    label(hwnd, "Y", 352, 584, 16, 18, f);
-    form.c.toast_y = edit(hwnd, &s.toast_y.to_string(), ID_TOAST_Y, 370, 581, 54, 23, f);
+    label(hwnd, "Filename", 26, 496, 50, 18, f);
+    form.c.filename = edit(hwnd, &s.filename, ID_FILENAME, 78, 493, 300, 23, f);
+    button(
+        hwnd,
+        "Default",
+        ID_FILENAME_DEFAULT,
+        384,
+        491,
+        72,
+        26,
+        false,
+        f,
+    );
+    label(
+        hwnd,
+        "Tokens are plain text, replaced when you save: %vidyaclips% %fulldate% %time% \
+         %year% %month% %day% %hour% %minute% %second% %windowname% %process%",
+        26,
+        520,
+        430,
+        34,
+        f,
+    );
+
+    group(hwnd, "Notifications", 12, 568, 462, 96, f);
+    label(hwnd, "Toast position", 26, 590, 78, 18, f);
+    form.c.toast_position = combo(hwnd, ID_TOAST_POSITION, 108, 587, 150, f);
+    label(hwnd, "X", 270, 590, 16, 18, f);
+    form.c.toast_x = edit(hwnd, &s.toast_x.to_string(), ID_TOAST_X, 288, 587, 54, 23, f);
+    label(hwnd, "Y", 352, 590, 16, 18, f);
+    form.c.toast_y = edit(hwnd, &s.toast_y.to_string(), ID_TOAST_Y, 370, 587, 54, 23, f);
+
+    form.c.toast_enabled = check(hwnd, "Show toast", ID_TOAST_ENABLED, 26, 615, 110, f);
+    form.c.toast_sound = check(hwnd, "Sound", ID_TOAST_SOUND, 150, 615, 90, f);
+    button(hwnd, "Test toast", ID_TOAST_TEST, 376, 612, 82, 24, false, f);
     label(
         hwnd,
         "Custom X/Y are pixels from the screen's upper-left corner.",
         26,
-        612,
+        640,
         430,
-        18,
+        16,
         f,
     );
 
-    button(hwnd, "Save", ID_SAVE, 274, 660, 90, 28, true, f);
-    button(hwnd, "Cancel", ID_CANCEL, 374, 660, 90, 28, false, f);
+    button(hwnd, "Save", ID_SAVE, 274, 676, 90, 28, true, f);
+    button(hwnd, "Cancel", ID_CANCEL, 374, 676, 90, 28, false, f);
+
+    // Version and repository link hug the bottom-left corner. The link is a
+    // static control with SS_NOTIFY (0x0100), so a click arrives as a command.
+    label(
+        hwnd,
+        concat!("VidyaClips ", env!("CARGO_PKG_VERSION")),
+        26,
+        674,
+        160,
+        16,
+        f,
+    );
+    form.c.link = child(
+        hwnd,
+        w!("STATIC"),
+        REPO_LABEL,
+        WS_CHILD | WS_VISIBLE | WINDOW_STYLE(0x0100),
+        ID_GITHUB,
+        26,
+        692,
+        246,
+        16,
+        f,
+    );
 
     // --- populate ---------------------------------------------------------
     combo_add(form.c.codec, "HEVC (H.265)");
@@ -678,6 +746,8 @@ unsafe fn build(form: &mut Form, hwnd: HWND) {
     set_check(form.c.game, s.audio_game);
     set_check(form.c.mic, s.audio_mic);
     set_check(form.c.autostart, s.autostart);
+    set_check(form.c.toast_enabled, s.toast_enabled);
+    set_check(form.c.toast_sound, s.toast_sound);
 }
 
 fn monitor_entries() -> Vec<(String, String)> {
@@ -788,24 +858,70 @@ unsafe fn collect(form: &Form) -> Result<Settings, String> {
         return Err("Choose a folder for clips.".into());
     }
 
-    s.toast_position = match combo_index(form.c.toast_position) {
-        1 => "top_left",
-        2 => "bottom_right",
-        3 => "bottom_left",
-        4 => "custom",
-        _ => "top_right",
-    }
-    .into();
+    s.toast_position = toast_position_value(combo_index(form.c.toast_position)).into();
     s.toast_x = parse_num(text_of(form.c.toast_x), "Custom toast X")?;
     s.toast_y = parse_num(text_of(form.c.toast_y), "Custom toast Y")?;
     if !(0..=32_767).contains(&s.toast_x) || !(0..=32_767).contains(&s.toast_y) {
         return Err("Custom toast coordinates must be between 0 and 32767 pixels.".into());
     }
 
+    s.filename = text_of(form.c.filename).trim().to_string();
+    s.toast_enabled = check_state(form.c.toast_enabled);
+    s.toast_sound = check_state(form.c.toast_sound);
+
     s.autostart = check_state(form.c.autostart);
 
     s.clamp();
     Ok(s)
+}
+
+fn toast_position_value(index: i32) -> &'static str {
+    match index {
+        1 => "top_left",
+        2 => "bottom_right",
+        3 => "bottom_left",
+        4 => "custom",
+        _ => "top_right",
+    }
+}
+
+/// Draw a sample toast with the values currently in the window - before Save -
+/// so custom X/Y coordinates can be checked against a real overlay. The
+/// filename in the sample is the user's own template, expanded with "now".
+unsafe fn test_toast(form: &Form) {
+    let x = text_of(form.c.toast_x)
+        .trim()
+        .parse()
+        .unwrap_or(form.settings.toast_x);
+    let y = text_of(form.c.toast_y)
+        .trim()
+        .parse()
+        .unwrap_or(form.settings.toast_y);
+    let template = text_of(form.c.filename);
+    let detail = preview_filename(&template);
+    crate::toaster::show(
+        form.tray,
+        "Clip saved",
+        &detail,
+        check_state(form.c.toast_sound),
+        toast_position_value(combo_index(form.c.toast_position)),
+        x,
+        y,
+    );
+}
+
+/// Hand the repository URL to the shell. The app itself stays offline: this
+/// only runs when the user clicks the link.
+unsafe fn open_repo(owner: HWND) {
+    let url = wide(REPO_URL);
+    let _ = ShellExecuteW(
+        Some(owner),
+        w!("open"),
+        PCWSTR(url.as_ptr()),
+        PCWSTR::null(),
+        PCWSTR::null(),
+        SW_SHOWNORMAL,
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -957,6 +1073,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     browse(form);
                     LRESULT(0)
                 }
+                ID_FILENAME_DEFAULT => {
+                    set_text(form.c.filename, DEFAULT_FILENAME);
+                    LRESULT(0)
+                }
+                ID_TOAST_TEST => {
+                    test_toast(form);
+                    LRESULT(0)
+                }
+                ID_GITHUB => {
+                    open_repo(hwnd);
+                    LRESULT(0)
+                }
                 _ => DefWindowProcW(hwnd, msg, wparam, lparam),
             }
         }
@@ -964,6 +1092,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             // Labels on a plain window otherwise paint on a white background.
             let hdc = HDC(wparam.0 as *mut c_void);
             SetBkMode(hdc, TRANSPARENT);
+            // 0x00BBGGRR: the repository link reads as a link, everything else
+            // keeps the default text colour.
+            let color = if lparam.0 as *mut c_void == form.c.link.0 {
+                COLORREF(0x00d4_6f1a)
+            } else {
+                COLORREF(0)
+            };
+            SetTextColor(hdc, color);
             LRESULT(COLOR_BTNFACE.0 as isize + 1)
         }
         WM_CLOSE => {

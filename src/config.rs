@@ -9,12 +9,25 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::System::Threading::{
+    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+};
+use windows::core::PWSTR;
 
 use crate::audio::AudioConfig;
 use crate::encode::{Codec, EncoderConfig, RateControl};
 
 pub const DEFAULT_OUT_DIR: &str = "F:\\clips";
+/// Reproduces the historical `vidyaclips_2026-12-13_20-01-44.mp4` name.
+pub const DEFAULT_FILENAME: &str = "%vidyaclips%_%fulldate%_%time%";
+/// Longest clip name stem we will build. Leaves room for the counter, the
+/// extension and the folder inside Windows' 260 character path limit.
+const MAX_STEM_CHARS: usize = 120;
 pub const DEFAULT_SAVE_HOTKEY: &str = "Ctrl+Alt+F10";
 pub const DEFAULT_SHORT_HOTKEY: &str = "Ctrl+Alt+F9";
 
@@ -55,6 +68,13 @@ pub struct Settings {
     pub mic_gain: f32,
     pub audio_kbps: u32,
     pub out_dir: String,
+    /// Filename template for saved clips. `%time%`, `%windowname%` and friends
+    /// are expanded at save time; see [`clip_stem`].
+    pub filename: String,
+    /// Show the overlay toast after a save or a warning.
+    pub toast_enabled: bool,
+    /// Play the quiet click when a clip is saved.
+    pub toast_sound: bool,
     pub hotkey_save: String,
     pub hotkey_short: String,
     /// Toast location: top_left, top_right, bottom_left, bottom_right, custom.
@@ -87,6 +107,9 @@ impl Default for Settings {
             mic_gain: 1.0,
             audio_kbps: 192,
             out_dir: DEFAULT_OUT_DIR.into(),
+            filename: DEFAULT_FILENAME.into(),
+            toast_enabled: true,
+            toast_sound: true,
             hotkey_save: DEFAULT_SAVE_HOTKEY.into(),
             hotkey_short: DEFAULT_SHORT_HOTKEY.into(),
             toast_position: "top_right".into(),
@@ -170,6 +193,9 @@ impl Settings {
         if self.out_dir.trim().is_empty() {
             self.out_dir = DEFAULT_OUT_DIR.into();
         }
+        if self.filename.trim().is_empty() {
+            self.filename = DEFAULT_FILENAME.into();
+        }
         if Hotkey::parse(&self.hotkey_save).is_none() {
             self.hotkey_save = DEFAULT_SAVE_HOTKEY.into();
         }
@@ -208,15 +234,20 @@ impl Settings {
     }
 
     /// Unique path for the next clip, e.g. `F:\clips\vidyaclips_2026-12-13_21-04-17.mp4`.
+    ///
+    /// `counter` only appears for the second and later clip with the same name,
+    /// which keeps colliding templates (`%vidyaclips%.mp4`) usable.
     pub fn clip_path(&self, counter: u64) -> PathBuf {
         let base = self.out_dir.trim();
-        let stamp = local_stamp();
+        let time = ClipTime::now();
+        let (window, process) = foreground_names();
+        let stem = clip_stem(&self.filename, &time, window.as_deref(), process.as_deref());
         let suffix = if counter > 0 {
             format!("_{counter}")
         } else {
             String::new()
         };
-        Path::new(base).join(format!("vidyaclips_{stamp}{suffix}.mp4"))
+        Path::new(base).join(format!("{stem}{suffix}.mp4"))
     }
 
     pub fn load() -> (Self, Option<String>) {
@@ -370,14 +401,204 @@ pub fn log_line(msg: &str) {
     }
 }
 
-fn local_stamp() -> String {
-    unsafe {
-        let t = GetLocalTime();
-        format!(
-            "{:04}-{:02}-{:02}_{:02}-{:02}-{:02}",
-            t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
-        )
+// ---------------------------------------------------------------------------
+// Clip filename template
+// ---------------------------------------------------------------------------
+
+/// The wall-clock pieces a filename template can use. A plain struct so the
+/// expansion logic can be tested without reading the system clock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClipTime {
+    pub year: u16,
+    pub month: u16,
+    pub day: u16,
+    pub hour: u16,
+    pub minute: u16,
+    pub second: u16,
+}
+
+impl ClipTime {
+    fn now() -> Self {
+        unsafe {
+            let t = GetLocalTime();
+            Self {
+                year: t.wYear,
+                month: t.wMonth,
+                day: t.wDay,
+                hour: t.wHour,
+                minute: t.wMinute,
+                second: t.wSecond,
+            }
+        }
     }
+
+    /// `2026-12-13`
+    fn date(&self) -> String {
+        format!("{:04}-{:02}-{:02}", self.year, self.month, self.day)
+    }
+
+    /// `20-01-44`
+    fn clock(&self) -> String {
+        format!("{:02}-{:02}-{:02}", self.hour, self.minute, self.second)
+    }
+}
+
+/// Expand a filename template into a file name stem (no folder, no `.mp4`).
+///
+/// Tokens are plain text substitutions; anything that is not a known token is
+/// left untouched so a typo stays visible instead of vanishing. The window and
+/// process tokens are filled in last, so text from a game title can never be
+/// mistaken for another token.
+pub fn clip_stem(
+    template: &str,
+    time: &ClipTime,
+    window: Option<&str>,
+    process: Option<&str>,
+) -> String {
+    let mut stem = template.to_string();
+    let tokens = [
+        ("%vidyaclips%", "vidyaclips".to_string()),
+        ("%fulldate%", time.date()),
+        ("%time%", time.clock()),
+        ("%year%", format!("{:04}", time.year)),
+        ("%month%", format!("{:02}", time.month)),
+        ("%day%", format!("{:02}", time.day)),
+        ("%hour%", format!("{:02}", time.hour)),
+        ("%minute%", format!("{:02}", time.minute)),
+        ("%second%", format!("{:02}", time.second)),
+    ];
+    for (token, value) in tokens {
+        stem = stem.replace(token, &value);
+    }
+    if stem.contains("%windowname%") {
+        stem = stem.replace("%windowname%", window.unwrap_or(""));
+    }
+    if stem.contains("%process%") {
+        stem = stem.replace("%process%", process.unwrap_or(""));
+    }
+    finish_stem(&stem, time)
+}
+
+/// The file name the current template would produce right now, extension
+/// included. Used by the settings window to show a realistic toast preview.
+pub fn preview_filename(template: &str) -> String {
+    let stem = clip_stem(template, &ClipTime::now(), None, None);
+    format!("{stem}.mp4")
+}
+
+/// Replace characters Windows will not accept in a file name, collapse runs of
+/// spaces, trim leading/trailing separators, and cap the length.
+fn finish_stem(raw: &str, time: &ClipTime) -> String {
+    let mut stem: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+            {
+                '-'
+            } else {
+                c
+            }
+        })
+        .collect();
+
+    // Game titles are full of double spaces and tabs; keep one space only.
+    let mut squeezed = String::with_capacity(stem.len());
+    let mut last_space = false;
+    for c in stem.chars() {
+        if c == ' ' {
+            if !last_space {
+                squeezed.push(c);
+            }
+            last_space = true;
+        } else {
+            squeezed.push(c);
+            last_space = false;
+        }
+    }
+    stem = squeezed;
+
+    // A missing window/process token leaves stray separators behind.
+    let stem = stem
+        .trim_matches(|c: char| c == ' ' || c == '.' || c == '-' || c == '_')
+        .to_string();
+    // `clip.mp4` should not become `clip.mp4.mp4`.
+    let stem = match stem.strip_suffix(".mp4") {
+        Some(without) => without.trim_end_matches([' ', '.']).to_string(),
+        None => stem,
+    };
+    let truncated: String = stem.chars().take(MAX_STEM_CHARS).collect();
+    let stem = truncated.trim_end_matches([' ', '.']).to_string();
+
+    // `CON.mp4` and friends are device names, not files.
+    let stem = if is_reserved(&stem) {
+        format!("clip_{stem}")
+    } else {
+        stem
+    };
+    if stem.is_empty() {
+        return format!("vidyaclips_{}_{}", time.date(), time.clock());
+    }
+    stem
+}
+
+fn is_reserved(stem: &str) -> bool {
+    let upper = stem.to_ascii_uppercase();
+    matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CLOCK$")
+        || matches!(
+            upper.strip_prefix("COM").or_else(|| upper.strip_prefix("LPT")),
+            Some(rest) if rest.len() == 1 && rest.chars().next().is_some_and(|c| ('1'..='9').contains(&c))
+        )
+}
+
+/// Title of the window in front (usually the game) and the program that owns
+/// it, read at save time so the filename describes what was being played.
+fn foreground_names() -> (Option<String>, Option<String>) {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() {
+            return (None, None);
+        }
+        let len = GetWindowTextLengthW(hwnd);
+        let title = if len > 0 {
+            let mut buf = vec![0u16; len as usize + 1];
+            let n = GetWindowTextW(hwnd, &mut buf);
+            let text = String::from_utf16_lossy(&buf[..n.max(0) as usize])
+                .trim()
+                .to_string();
+            (!text.is_empty()).then_some(text)
+        } else {
+            None
+        };
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        (title, process_name(pid))
+    }
+}
+
+/// Executable stem of a process id, e.g. `SonsOfTheForest`.
+unsafe fn process_name(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+    let mut buf = [0u16; 260];
+    let mut size = buf.len() as u32;
+    let ok = QueryFullProcessImageNameW(
+        handle,
+        PROCESS_NAME_WIN32,
+        PWSTR(buf.as_mut_ptr()),
+        &mut size,
+    )
+    .is_ok();
+    let _ = CloseHandle(handle);
+    if !ok || size == 0 {
+        return None;
+    }
+    let path = String::from_utf16_lossy(&buf[..size as usize]);
+    Path::new(&path)
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .filter(|stem| !stem.is_empty())
 }
 
 // ---------------------------------------------------------------------------
@@ -559,6 +780,7 @@ mod tests {
             bitrate_mbps: 1000.0,
             audio_kbps: 5,
             capture: "nonsense".into(),
+            filename: "   ".into(),
             toast_position: "nonsense".into(),
             toast_x: -10,
             toast_y: 50_000,
@@ -574,6 +796,7 @@ mod tests {
         assert_eq!(s.toast_position, "top_right");
         assert_eq!(s.toast_x, 0);
         assert_eq!(s.toast_y, 32_767);
+        assert_eq!(s.filename, DEFAULT_FILENAME);
     }
 
     #[test]
@@ -589,6 +812,8 @@ mod tests {
         assert_eq!(back.capture_backend(), crate::capture::Backend::DesktopDup);
         assert_eq!(back.hotkey_save, DEFAULT_SAVE_HOTKEY);
         assert!(back.autostart);
+        assert_eq!(back.filename, DEFAULT_FILENAME);
+        assert!(back.toast_enabled && back.toast_sound);
     }
 
     #[test]
@@ -629,5 +854,98 @@ mod tests {
     #[test]
     fn log_line_cap_is_two_hundred_kilobytes() {
         assert_eq!(LOG_MAX_BYTES, 200_000);
+    }
+
+    fn sample_time() -> ClipTime {
+        ClipTime {
+            year: 2026,
+            month: 12,
+            day: 13,
+            hour: 20,
+            minute: 1,
+            second: 44,
+        }
+    }
+
+    #[test]
+    fn default_template_reproduces_the_old_name() {
+        let stem = clip_stem(DEFAULT_FILENAME, &sample_time(), None, None);
+        assert_eq!(stem, "vidyaclips_2026-12-13_20-01-44");
+    }
+
+    #[test]
+    fn every_token_expands() {
+        let stem = clip_stem(
+            "%vidyaclips%_%year%%month%%day%_%hour%%minute%%second%_%fulldate%_%time%",
+            &sample_time(),
+            None,
+            None,
+        );
+        assert_eq!(stem, "vidyaclips_20261213_200144_2026-12-13_20-01-44");
+    }
+
+    #[test]
+    fn window_and_process_tokens_use_the_foreground_app() {
+        let stem = clip_stem(
+            "%process% - %windowname%",
+            &sample_time(),
+            Some("Sons of the Forest"),
+            Some("SonsOfTheForest"),
+        );
+        assert_eq!(stem, "SonsOfTheForest - Sons of the Forest");
+    }
+
+    #[test]
+    fn missing_window_and_process_leave_no_stray_separators() {
+        let stem = clip_stem("%process%_%time%", &sample_time(), None, None);
+        assert_eq!(stem, "20-01-44");
+    }
+
+    #[test]
+    fn illegal_characters_are_replaced() {
+        let stem = clip_stem(
+            "a/b:c*d?e\"f<g>h|i",
+            &sample_time(),
+            Some("Tabs\there\nnewline"),
+            None,
+        );
+        assert!(
+            stem.chars()
+                .all(|c| !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')),
+            "unexpected leftover: {stem}"
+        );
+        assert!(!stem.contains('\n'));
+    }
+
+    #[test]
+    fn unknown_tokens_are_left_visible() {
+        let stem = clip_stem("clip_%nope%", &sample_time(), None, None);
+        assert_eq!(stem, "clip_%nope%");
+    }
+
+    #[test]
+    fn an_empty_template_falls_back_to_the_default_name() {
+        assert_eq!(
+            clip_stem("", &sample_time(), None, None),
+            "vidyaclips_2026-12-13_20-01-44"
+        );
+    }
+
+    #[test]
+    fn a_typed_mp4_extension_is_not_doubled() {
+        assert_eq!(clip_stem("clip.mp4", &sample_time(), None, None), "clip");
+    }
+
+    #[test]
+    fn reserved_device_names_get_a_prefix() {
+        assert_eq!(clip_stem("CON", &sample_time(), None, None), "clip_CON");
+        assert_eq!(clip_stem("com1", &sample_time(), None, None), "clip_com1");
+        assert_eq!(clip_stem("Console", &sample_time(), None, None), "Console");
+    }
+
+    #[test]
+    fn long_names_are_capped() {
+        let stem = clip_stem(&"x".repeat(400), &sample_time(), None, None);
+        assert_eq!(stem.chars().count(), MAX_STEM_CHARS);
     }
 }

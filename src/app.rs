@@ -663,10 +663,10 @@ impl App {
     fn balloon(&self, title: &str, body: &str, warning: bool) {
         // The Steam-style toast replaces the system balloon: same information,
         // but on screen for a few seconds with a quiet click on success.
-        if !self.tray_added {
+        if !self.tray_added || !self.settings.toast_enabled {
             return;
         }
-        let sound = !warning && title == "Clip saved";
+        let sound = !warning && title == "Clip saved" && self.settings.toast_sound;
         toaster::show(
             self.hwnd,
             title,
