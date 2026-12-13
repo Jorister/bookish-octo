@@ -20,7 +20,18 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Build GUI application
-        run: cargo build --release --bin vidyaclips
+        shell: pwsh
+        run: |
+          cargo build --release --bin vidyaclips 2>&1 | Tee-Object -FilePath cargo-build.log
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            $lines = @(Get-Content cargo-build.log)
+            $first = $lines | Select-String -Pattern '^error' | Select-Object -First 1
+            $start = if ($first) { $first.LineNumber } else { [Math]::Max(1, $lines.Count - 30) }
+            $end = [Math]::Min($lines.Count - 1, $start + 8)
+            $lines[($start - 1)..$end] | ForEach-Object { Write-Host "::error::$_" }
+            exit $code
+          }
 
       - name: Stage the standalone executable
         shell: pwsh
