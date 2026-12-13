@@ -656,10 +656,8 @@ impl App {
 
     fn on_tray(&mut self, event: u32) {
         match event {
-            WM_RBUTTONUP | WM_CONTEXTMENU => self.show_menu(),
-            WM_LBUTTONDBLCLK => {
-                let secs = self.settings.clip_secs;
-                self.request_save(secs);
+            WM_RBUTTONUP | WM_CONTEXTMENU | WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
+                self.show_menu();
             }
             _ => {}
         }
