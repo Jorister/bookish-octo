@@ -24,9 +24,10 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_SESSION_DISCONNECTED,
-    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTPUT_DESC, IDXGIDevice, IDXGIFactory1,
-    IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
+    CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_INVALID_CALL,
+    DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+    DXGI_OUTPUT_DESC, IDXGIDevice, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication,
+    IDXGIResource,
 };
 use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
@@ -61,6 +62,11 @@ pub struct DesktopDuplication {
     height: u32,
     qpc_freq: i64,
     secure_desktop_logged: bool,
+    /// True once a duplication loss has been logged and not yet followed by a
+    /// healthy acquire (a released frame or a wait timeout). Keeps the log
+    /// quiet if `DuplicateOutput` succeeds repeatedly during an outage while
+    /// `AcquireNextFrame` keeps rejecting the new interface.
+    outage_logged: bool,
     /// When the last re-acquire attempt ran, so failures retry at a sane rate.
     last_attempt: Option<Instant>,
     /// First failure of the current outage, kept so recovery can be logged once.
@@ -110,6 +116,7 @@ impl DesktopDuplication {
                 height,
                 qpc_freq: freq.max(1),
                 secure_desktop_logged: false,
+                outage_logged: false,
                 last_attempt: None,
                 last_error: None,
             })
@@ -128,9 +135,11 @@ impl DesktopDuplication {
     /// normal event, not a fatal error: the interface is released and rebuilt,
     /// and the buffer waits for the desktop to come back instead of stopping.
     pub fn acquire(&mut self, timeout_ms: u32) -> Result<Option<(i64, ID3D11Texture2D)>> {
-        // Clone the COM pointer so the borrow of `self` ends here: the failure
-        // paths below replace `self.duplication`.
-        let Some(duplication) = self.duplication.clone() else {
+        // Take ownership rather than cloning so only one COM reference to the
+        // duplication exists. DXGI allows a single duplication per output, so a
+        // live local clone across `self.reacquire` used to block the immediate
+        // `DuplicateOutput` call.
+        let Some(duplication) = self.duplication.take() else {
             return Ok(self.reacquire(timeout_ms));
         };
 
@@ -138,28 +147,22 @@ impl DesktopDuplication {
         let mut resource: Option<IDXGIResource> = None;
 
         let acquired = unsafe { duplication.AcquireNextFrame(timeout_ms, &mut info, &mut resource) };
-        let code = match acquired {
-            Ok(()) => None,
-            Err(e) => Some(e.code()),
-        };
-        if let Some(code) = code {
+        if let Err(e) = acquired {
+            drop(resource);
+            let code = e.code();
             if code == DXGI_ERROR_WAIT_TIMEOUT {
+                self.duplication = Some(duplication);
+                self.mark_healthy();
                 return Ok(None);
             }
-            if code == DXGI_ERROR_ACCESS_LOST || code == DXGI_ERROR_SESSION_DISCONNECTED {
-                // Release the dead interface *before* creating its replacement:
-                // DXGI refuses a second duplication for the same output while
-                // the old one is still alive.
-                self.duplication = None;
-                self.copy = None;
-                self.secure_desktop_logged = false;
-                crate::config::log_line(
-                    "capture: display changed (screen off, lock, mode switch or fullscreen \
-                     app); re-acquiring desktop duplication",
-                );
+            if needs_reacquire(code) {
+                // Release the dead interface *before* creating its replacement.
+                drop(duplication);
+                self.invalidate("AcquireNextFrame", code);
                 return Ok(self.reacquire(timeout_ms));
             }
             if code == E_ACCESSDENIED {
+                self.duplication = Some(duplication);
                 if !self.secure_desktop_logged {
                     self.secure_desktop_logged = true;
                     crate::config::log_line(
@@ -168,19 +171,62 @@ impl DesktopDuplication {
                 }
                 return Ok(None);
             }
-            return Err(windows::core::Error::from(code)).context("AcquireNextFrame");
+            self.duplication = Some(duplication);
+            return Err(e).context("AcquireNextFrame");
         }
 
         let result = self.copy_frame(&info, resource.as_ref());
-        // ReleaseFrame must happen exactly once per successful acquire, even if
-        // copying failed, or the next AcquireNextFrame stalls.
-        if let Some(duplication) = self.duplication.clone() {
-            unsafe {
-                let _ = duplication.ReleaseFrame();
+        // Drop the acquired desktop surface before returning the frame to DXGI.
+        drop(resource);
+        // ReleaseFrame must happen once per successful acquire, even if copying
+        // failed. If ReleaseFrame itself reports the duplication is lost (or
+        // out of sync), discard it immediately instead of letting the next
+        // AcquireNextFrame fail with DXGI_ERROR_INVALID_CALL.
+        let released = unsafe { duplication.ReleaseFrame() };
+        if let Err(e) = released {
+            drop(duplication);
+            let code = e.code();
+            if needs_reacquire(code) || code == E_ACCESSDENIED {
+                self.invalidate("ReleaseFrame", code);
+                return Ok(self.reacquire(timeout_ms));
+            }
+            self.copy = None;
+            return Err(e).context("ReleaseFrame");
+        }
+
+        self.duplication = Some(duplication);
+        self.mark_healthy();
+        result
+    }
+
+    fn invalidate(&mut self, call: &str, code: HRESULT) {
+        self.duplication = None;
+        self.copy = None;
+        self.secure_desktop_logged = false;
+        if !self.outage_logged {
+            self.outage_logged = true;
+            crate::config::log_line(&format!(
+                "capture: desktop duplication invalidated ({call}: 0x{:08X} — screen off, lock, \
+                 secure prompt, mode switch or fullscreen app); re-acquiring",
+                code.0 as u32
+            ));
+        }
+    }
+
+    fn mark_healthy(&mut self) {
+        self.secure_desktop_logged = false;
+        if self.outage_logged {
+            self.outage_logged = false;
+            if let Some(error) = self.last_error.take() {
+                crate::config::log_line(&format!(
+                    "capture: desktop duplication re-acquired (was: {error})"
+                ));
+            } else {
+                crate::config::log_line(
+                    "capture: desktop duplication re-acquired after a display change",
+                );
             }
         }
-        self.secure_desktop_logged = false;
-        result
     }
 
     /// Try to rebuild the duplication, at most once per [`REACQUIRE_INTERVAL`].
@@ -195,29 +241,16 @@ impl DesktopDuplication {
         }
         self.last_attempt = Some(Instant::now());
 
-        match self.reopen() {
-            Ok(()) => {
-                if let Some(error) = self.last_error.take() {
-                    crate::config::log_line(&format!(
-                        "capture: desktop duplication re-acquired (was: {error})"
-                    ));
-                } else {
-                    crate::config::log_line(
-                        "capture: desktop duplication re-acquired after a display change",
-                    );
-                }
-            }
-            Err(e) => {
-                // Log once per outage: a locked machine would otherwise fill
-                // the log with one line per second.
-                if self.last_error.is_none() {
-                    let text = format!("{e:#}");
-                    crate::config::log_line(&format!(
-                        "capture: desktop duplication unavailable ({text}); buffering the last \
-                         frame and retrying"
-                    ));
-                    self.last_error = Some(text);
-                }
+        if let Err(e) = self.reopen() {
+            // Log once per outage: a locked machine would otherwise fill
+            // the log with one line per second.
+            if self.last_error.is_none() {
+                let text = format!("{e:#}");
+                crate::config::log_line(&format!(
+                    "capture: desktop duplication unavailable ({text}); buffering the last \
+                     frame and retrying"
+                ));
+                self.last_error = Some(text);
             }
         }
         None
@@ -318,6 +351,18 @@ impl DesktopDuplication {
     }
 }
 
+/// Whether an error from `AcquireNextFrame` or `ReleaseFrame` means the current
+/// duplication interface is gone or out of sync and should be recreated.
+///
+/// Alongside `ACCESS_LOST` and `SESSION_DISCONNECTED`, DXGI can return
+/// `DXGI_ERROR_INVALID_CALL` (0x887A0001) on desktop transitions (such as UAC
+/// or lock-screen switches) or when the previous frame was not cleanly released.
+fn needs_reacquire(code: HRESULT) -> bool {
+    code == DXGI_ERROR_ACCESS_LOST
+        || code == DXGI_ERROR_SESSION_DISCONNECTED
+        || code == DXGI_ERROR_INVALID_CALL
+}
+
 /// How long the caller should wait before the next re-acquire attempt.
 /// `None` means "attempt now": either nothing has been tried yet, or the last
 /// attempt is old enough. The wait never exceeds the capture timeout, so a
@@ -401,5 +446,17 @@ mod tests {
         // Once the interval has passed the desktop is probed again.
         let old = Instant::now() - REACQUIRE_INTERVAL - Duration::from_millis(1);
         assert!(retry_delay(Some(old), 20).is_none());
+    }
+
+    #[test]
+    fn invalid_call_triggers_reacquire_alongside_access_lost() {
+        assert!(needs_reacquire(DXGI_ERROR_ACCESS_LOST));
+        assert!(needs_reacquire(DXGI_ERROR_SESSION_DISCONNECTED));
+        assert!(needs_reacquire(DXGI_ERROR_INVALID_CALL));
+        assert!(needs_reacquire(HRESULT(0x887A_0001u32 as i32)));
+
+        assert!(!needs_reacquire(DXGI_ERROR_WAIT_TIMEOUT));
+        assert!(!needs_reacquire(E_ACCESSDENIED));
+        assert!(!needs_reacquire(HRESULT(0)));
     }
 }
